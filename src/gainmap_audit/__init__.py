@@ -1,5 +1,5 @@
-"""Read-only auditing of HDR gain maps in photo files."""
+"""Auditing and lossless ISO 21496-1 grafting for HDR gain maps in photo files."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]

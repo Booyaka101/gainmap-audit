@@ -4,6 +4,35 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- Opt-in `gmaudit graft INPUT -o OUTPUT [--overwrite] [--json]` subcommand to
+  losslessly bridge Apple HDR (`HDRGainMap` XMP and Apple MakerNote tags
+  `0x0021`/`0x0030`) and Adobe/Google `hdrgm` XMP gain-map metadata into
+  standards-compliant ISO/IEC 21496-1 APP2 (JPEG) and `tmap` + `idat`/`iloc`/`altr`
+  (HEIF/AVIF ISOBMFF) containers without re-encoding the primary SDR image or
+  gain-map bitstreams.
+- Hard safety gates on every `graft` output: atomic temporary-file write (never
+  modifies the source in place), exact primary image bitstream / `mdat` and
+  `iloc` item SHA-256 invariance verification, and self-verification through
+  `detect.classify()` confirming ISO 21496-1 compliance before replacing the
+  target path.
+- Pure-stdlib 64-bit perceptual `dHash` fallback pairing (`dhash.py`) decoding
+  embedded EXIF IFD1 JPEG thumbnails (for JPEG, HEIC, and AVIF) and baseline
+  JPEG DCT-DC luma grids with EXIF/ISOBMFF orientation normalization.
+- `gmaudit diff --match auto` (cascading filename stem -> EXIF capture
+  timestamp -> perceptual `dHash` fallback), `--match dhash`, and
+  `--dhash-threshold N` (default `10`).
+- Primary-vs-gain-map orientation consistency checks in `detect.classify()`
+  catching EXIF `Orientation` disagreements, ISOBMFF `irot`/`imir`
+  disagreements, and transposed coded dimensions (`SOF`/`ispe`), exposed via
+  `orientation_mismatch` and `--fail-on orientation-mismatch`.
+
+### Fixed
+- `pairing.build_pairs` with `--match relpath` now passes both path and root to
+  the relative-path matcher cleanly.
+
 ## [0.1.2] - 2026-09-22
 
 ### Fixed
