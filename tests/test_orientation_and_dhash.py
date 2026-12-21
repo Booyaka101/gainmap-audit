@@ -488,3 +488,21 @@ def test_cli_diff_match_auto_catches_stripped_renamed_photo(tmp_path, capsys):
     )
     capsys.readouterr()
     assert bad_code == cli.EXIT_USAGE
+
+
+def test_dhash_corrupt_dht_and_tiny_jpegs_return_none_without_crashing():
+    # Overflowing DHT counts (5 codes of length 1 > 2^1) must return None, never IndexError.
+    bad_dht_payload = bytes([0x00]) + bytes([5] + [0] * 15) + bytes([0, 1, 2, 3, 4])
+    bad_dht = b"\xff\xc4" + struct.pack(">H", len(bad_dht_payload) + 2) + bad_dht_payload
+    sof = b"\xff\xc0" + struct.pack(">HBHHBBBB", 11, 8, 16, 16, 1, 1, 0x11, 0)
+    sos = b"\xff\xda" + struct.pack(">HBBBBBB", 8, 1, 1, 0x00, 0, 63, 0)
+    corrupt_dht_jpeg = b"\xff\xd8" + bad_dht + sof + sos + b"\x00\x00\xff\xd9"
+    assert dhash.dhash_from_jpeg_bytes(corrupt_dht_jpeg) is None
+
+    # Truncated DHT payload and tiny (< 8x8) frame must also degrade cleanly to None.
+    trunc_dht_jpeg = b"\xff\xd8\xff\xc4\x00\x05\x00\x01\x02\xff\xd9"
+    assert dhash.dhash_from_jpeg_bytes(trunc_dht_jpeg) is None
+
+    tiny_sof = b"\xff\xc0" + struct.pack(">HBHHBBBB", 11, 8, 4, 4, 1, 1, 0x11, 0)
+    tiny_jpeg = b"\xff\xd8" + tiny_sof + sos + b"\x00\xff\xd9"
+    assert dhash.dhash_from_jpeg_bytes(tiny_jpeg) is None

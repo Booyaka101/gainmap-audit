@@ -228,7 +228,7 @@ def _run_graft(args: argparse.Namespace) -> int:
     dst = Path(args.output)
     if not src.is_file():
         raise UsageError(f"input file not found: {args.input}")
-    if src.resolve() == dst.resolve():
+    if graft.is_same_file(src, dst):
         raise UsageError("refusing to overwrite source in place; choose a distinct --output path")
     if not dst.parent.is_dir():
         raise UsageError(f"output directory does not exist: {dst.parent}")
