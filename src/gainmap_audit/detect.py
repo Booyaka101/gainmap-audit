@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import isobmff, jpeg, xmp
+from . import exif, isobmff, jpeg, xmp
 from .reader import FileError, FileWindow
 
 NONE = "none"
@@ -24,6 +24,10 @@ ISO_HEIF = "iso-heif"
 APPLE_AUX = "apple-aux"
 ORPHANED = "orphaned"
 ERROR = "error"
+ORIENTATION_MISMATCH = "orientation-mismatch"
+
+# Minimum aspect ratio required before treating swapped coded width/height as rotated.
+_MIN_ASPECT_FOR_ORIENTATION_CHECK = 1.15
 
 STATES = (NONE, ULTRAHDR, ISO_JPEG, ISO_HEIF, APPLE_AUX, ORPHANED, ERROR)
 GAIN_MAP_STATES = frozenset({ULTRAHDR, ISO_JPEG, ISO_HEIF, APPLE_AUX})
@@ -83,6 +87,7 @@ class FileReport:
     error: str | None = None
     rules_fired: tuple[str, ...] = ()
     ultrahdr: str | None = field(default=None, compare=False)
+    orientation_mismatch: str | None = None
 
     @property
     def has_gain_map(self) -> bool:
@@ -103,6 +108,8 @@ class FileReport:
             "gain_map": self.gain_map.as_dict() if self.gain_map else None,
             "error": self.error,
         }
+        if self.orientation_mismatch is not None:
+            data["orientation_mismatch"] = self.orientation_mismatch
         if self.ultrahdr is not None:
             data["ultrahdr"] = self.ultrahdr
         return data
@@ -203,7 +210,24 @@ def _classify_jpeg(window: FileWindow, path: Path) -> FileReport:
     _rule_orphaned(found, index, secondary_xmp)
 
     state, evidence, gain_map, fired = found.resolve("JPEG")
-    return FileReport(path, state, "jpeg", window.size, evidence, gain_map, None, fired)
+    mismatch = (
+        _check_jpeg_orientation(found, images, gain_map, index)
+        if state in GAIN_MAP_STATES
+        else None
+    )
+    if mismatch is not None:
+        evidence = tuple(found.evidence)
+    return FileReport(
+        path,
+        state,
+        "jpeg",
+        window.size,
+        evidence,
+        gain_map,
+        None,
+        fired,
+        orientation_mismatch=mismatch,
+    )
 
 
 def _rule_ultrahdr(
@@ -395,7 +419,24 @@ def _classify_isobmff(window: FileWindow, path: Path) -> FileReport:
             _rule_apple_urn_scan(found, window, "meta box carries no tmap item or gain map auxC")
 
     state, evidence, gain_map, fired = found.resolve("ISOBMFF")
-    return FileReport(path, state, "isobmff", window.size, evidence, gain_map, None, fired)
+    mismatch = (
+        _check_isobmff_orientation(found, window, meta, gain_map)
+        if state in GAIN_MAP_STATES and meta is not None
+        else None
+    )
+    if mismatch is not None:
+        evidence = tuple(found.evidence)
+    return FileReport(
+        path,
+        state,
+        "isobmff",
+        window.size,
+        evidence,
+        gain_map,
+        None,
+        fired,
+        orientation_mismatch=mismatch,
+    )
 
 
 def _rule_iso_heif(
@@ -472,3 +513,139 @@ def _rule_apple_urn_scan(found: _Findings, window: FileWindow, why: str) -> None
         GainMap(source="urn-scan", offset=hit),
     )
     found.note("urn-scan", "state came from a literal byte scan, not a parsed box tree", hit)
+
+
+def _dimensions_transposed(
+    primary_dims: tuple[int, int] | None, gain_dims: tuple[int, int] | None
+) -> bool:
+    """True when non-square primary and gain map coded dimensions have opposite axes."""
+    if primary_dims is None or gain_dims is None:
+        return False
+    pw, ph = primary_dims
+    gw, gh = gain_dims
+    if min(pw, ph) <= 0 or min(gw, gh) <= 0:
+        return False
+    p_ratio = max(pw, ph) / min(pw, ph)
+    g_ratio = max(gw, gh) / min(gw, gh)
+    if p_ratio < _MIN_ASPECT_FOR_ORIENTATION_CHECK or g_ratio < _MIN_ASPECT_FOR_ORIENTATION_CHECK:
+        return False
+    return (pw > ph) != (gw > gh)
+
+
+def _locate_jpeg_gain_map_image(
+    images: tuple[jpeg.JpegImage, ...],
+    gain_map: GainMap | None,
+    index: jpeg.MpfIndex | None,
+) -> jpeg.JpegImage | None:
+    if len(images) < 2:
+        return None
+    if gain_map is not None and gain_map.offset is not None:
+        match = next((img for img in images[1:] if img.offset == gain_map.offset), None)
+        if match is not None:
+            return match
+    if index is not None and index.gain_map_candidates:
+        cand_offsets = {c.offset for c in index.gain_map_candidates}
+        match = next((img for img in images[1:] if img.offset in cand_offsets), None)
+        if match is not None:
+            return match
+    return images[1]
+
+
+def _check_jpeg_orientation(
+    found: _Findings,
+    images: tuple[jpeg.JpegImage, ...],
+    gain_map: GainMap | None,
+    index: jpeg.MpfIndex | None,
+) -> str | None:
+    """Check EXIF Orientation and coded-axis consistency between primary and gain map."""
+    primary = images[0]
+    secondary = _locate_jpeg_gain_map_image(images, gain_map, index)
+    if secondary is None:
+        return None
+
+    pri_exif = jpeg.read_exif(primary)
+    sec_exif = jpeg.read_exif(secondary)
+    pri_orient = pri_exif.orientation if pri_exif and pri_exif.orientation else 1
+    sec_orient = sec_exif.orientation if sec_exif else None
+
+    if sec_orient is not None and sec_orient != pri_orient:
+        detail = (
+            f"primary EXIF Orientation={pri_orient} ({exif.orientation_label(pri_orient)}) "
+            f"disagrees with gain map image {secondary.index} EXIF Orientation={sec_orient} "
+            f"({exif.orientation_label(sec_orient)})"
+        )
+        found.note(ORIENTATION_MISMATCH, detail, secondary.offset)
+        return detail
+
+    pri_dims = jpeg.image_dimensions(primary)
+    sec_dims = jpeg.image_dimensions(secondary)
+    if _dimensions_transposed(pri_dims, sec_dims):
+        assert pri_dims is not None and sec_dims is not None
+        detail = (
+            f"primary coded dimensions {pri_dims[0]}x{pri_dims[1]} are transposed relative to "
+            f"gain map image {secondary.index} coded dimensions {sec_dims[0]}x{sec_dims[1]}"
+        )
+        found.note(ORIENTATION_MISMATCH, detail, secondary.offset)
+        return detail
+    return None
+
+
+def _check_isobmff_orientation(
+    found: _Findings,
+    window: FileWindow,
+    meta: isobmff.MetaBox,
+    gain_map: GainMap | None,
+) -> str | None:
+    """Check irot/imir, EXIF Orientation, and ispe axes between primary and gain map."""
+    if meta.primary_item is None or gain_map is None or gain_map.item_id is None:
+        return None
+    pri_id = meta.primary_item
+    gm_id = gain_map.item_id
+    if gm_id == pri_id:
+        return None
+
+    pri_rot = meta.item_rotations.get(pri_id, 0)
+    gm_rot = meta.item_rotations.get(gm_id, 0)
+    if pri_rot != gm_rot:
+        detail = (
+            f"primary item {pri_id} irot={pri_rot} deg disagrees with "
+            f"gain map item {gm_id} irot={gm_rot} deg"
+        )
+        found.note(ORIENTATION_MISMATCH, detail, meta.offset)
+        return detail
+
+    pri_mir = meta.item_mirrors.get(pri_id)
+    gm_mir = meta.item_mirrors.get(gm_id)
+    if pri_mir != gm_mir:
+        detail = (
+            f"primary item {pri_id} imir={pri_mir} disagrees with "
+            f"gain map item {gm_id} imir={gm_mir}"
+        )
+        found.note(ORIENTATION_MISMATCH, detail, meta.offset)
+        return detail
+
+    pri_exif = isobmff.read_item_exif(window, meta, pri_id)
+    gm_exif = isobmff.read_item_exif(window, meta, gm_id)
+    if gm_exif and gm_exif.orientation is not None:
+        pri_orient = pri_exif.orientation if pri_exif and pri_exif.orientation else 1
+        if gm_exif.orientation != pri_orient:
+            detail = (
+                f"primary item {pri_id} EXIF Orientation={pri_orient} "
+                f"({exif.orientation_label(pri_orient)}) disagrees with gain map item {gm_id} "
+                f"EXIF Orientation={gm_exif.orientation} "
+                f"({exif.orientation_label(gm_exif.orientation)})"
+            )
+            found.note(ORIENTATION_MISMATCH, detail, meta.offset)
+            return detail
+
+    pri_dims = meta.item_dimensions.get(pri_id)
+    gm_dims = meta.item_dimensions.get(gm_id)
+    if _dimensions_transposed(pri_dims, gm_dims):
+        assert pri_dims is not None and gm_dims is not None
+        detail = (
+            f"primary item {pri_id} ispe {pri_dims[0]}x{pri_dims[1]} is transposed relative to "
+            f"gain map item {gm_id} ispe {gm_dims[0]}x{gm_dims[1]}"
+        )
+        found.note(ORIENTATION_MISMATCH, detail, meta.offset)
+        return detail
+    return None

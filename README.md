@@ -10,12 +10,16 @@ resizer, or cloud photo library silently drops: the photo still opens fine,
 it just renders flat everywhere from then on. `gmaudit` finds those photos
 before you notice months later that your library went dark.
 
-**`gmaudit` never writes to your images.** It opens files read-only, parses
-container metadata, and reports what it finds. It does not decode pixels,
-does not repair anything, and does not touch the filesystem except to read.
-If you want to actually rebuild a stripped gain map, that's a job for
+**`gmaudit check`, `scan`, and `diff` never write to your images.** They open
+files read-only, parse container metadata, and report what they find. For
+lossless interoperability upgrades, the opt-in `gmaudit graft` subcommand
+bridges Apple HDR / Ultra HDR gain-map metadata into ISO 21496-1 APP2 (JPEG) or
+`tmap` (HEIF/AVIF) containers without re-encoding the primary SDR image or gain
+map bitstreams. Every `graft` write goes to a new output path atomically and is
+gated on exact primary bitstream SHA-256 invariance plus self-verification.
+If you need to rebuild a stripped gain map from pixels, that's a job for
 [libultrahdr](https://github.com/google/libultrahdr); `gmaudit` can shell out
-to its `ultrahdr_app` for cross-verification (`--verify-with-ultrahdr`) but
+to its `ultrahdr_app` for cross-verification (`--verify-with-ultrahdr`) and
 only ever asks it to read, never to write a file.
 
 ## Install
@@ -115,9 +119,34 @@ $ gmaudit diff photos/ export/ -r
 ```
 
 Pairs files by filename stem, case-insensitively, so an extension change
-across the round trip (`.HEIC` in, `.jpg` out) still matches. Pass
-`--match relpath` to pair by path relative to each root instead, if your
-export keeps the folder structure but changes every filename.
+across the round trip (`.HEIC` in, `.jpg` out) still matches. Additional
+`--match` modes:
+
+- `stem` (default) -- case-insensitive filename stem.
+- `relpath` -- path relative to each root, if your export keeps the folder
+  structure.
+- `auto` -- filename stem first, then EXIF capture timestamp fallback, then
+  pure-stdlib thumbnail / JPEG DCT-DC perceptual `dHash` fallback when
+  filenames and EXIF timestamps diverge.
+- `dhash` -- perceptual `dHash` pairing directly (tune with
+  `--dhash-threshold N`, default `10`).
+
+### Losslessly graft Apple / Ultra HDR metadata to ISO 21496-1
+
+```
+$ gmaudit graft IMG_0421.HEIC -o IMG_0421_iso.heic
+$ gmaudit graft apple_photo.jpg -o apple_photo_iso.jpg --json
+```
+
+Writes a new ISO/IEC 21496-1 compliant file without re-encoding the primary SDR
+image or gain map bitstreams. For JPEG, inserts ISO 21496-1 APP2 segments and
+updates MPF offsets (plus `Container:Directory` length when present). For
+HEIF/AVIF, adds a `tmap` derived item referencing the original primary and gain
+map items, stores the ISO 21496-1 metadata in `idat`/`iloc`, and preserves
+existing `auxC` metadata for backwards compatibility. Never modifies the source
+in place; refuses to overwrite an existing `--output` unless `--overwrite` is
+passed; atomically verifies primary bitstream / `mdat` SHA-256 invariance and
+`gmaudit` ISO 21496-1 detection before moving the output into place.
 
 Each pair gets one of:
 
@@ -139,7 +168,9 @@ Each pair gets one of:
 - `--json` -- emit JSON instead of the table (schema shown above; `diff` emits `{"pairs": [...]}`).
 - `--csv PATH` -- also write results as CSV to `PATH`.
 - `--fail-on LIST` -- comma-separated states/verdicts that make the process exit 1.
-  Default: `stripped,orphaned`.
+  Default: `stripped,orphaned`. Also accepts `orientation-mismatch` to fail when
+  a gain map's EXIF `Orientation`, ISOBMFF `irot`/`imir`, or coded aspect axis
+  disagrees with the primary image.
 - `--verify-with-ultrahdr [PATH]` -- ask libultrahdr's `ultrahdr_app` about
   every JPEG and record its answer alongside our own, with a warning on stderr
   wherever the two disagree. Looks up `ultrahdr_app` on `PATH` if no argument is
@@ -229,9 +260,10 @@ it is kept out of `tests/`.
 - Detects the four gain map flavours in current use. A future or
   proprietary flavour with none of these markers reports `none`, correctly
   meaning "no gain map found," not "verified absent by inspecting pixels."
-- Pairing across a source and export tree is filename-based (stem or
-  relative path). If an export tool renames files unpredictably, pairing
-  won't find the match.
+- Pure-stdlib perceptual `dHash` pairing decodes baseline JPEG DCT-DC grids and
+  embedded EXIF IFD1 thumbnails (in JPEG, HEIC, and AVIF). Progressive JPEGs
+  or HEIC/AVIF files without an embedded JPEG thumbnail fall back to filename
+  or EXIF timestamp pairing.
 - `--verify-with-ultrahdr` only checks JPEGs, since that's what `ultrahdr_app`
   reads. It also needs a built `ultrahdr_app`, which libultrahdr does not ship
   as a release binary, so you have to build it yourself.
