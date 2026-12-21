@@ -177,7 +177,8 @@ def decode_jpeg_dc_grid(data: bytes) -> list[list[float]] | None:
         if marker == _DQT:
             _parse_dqt(payload, qt_dc)
         elif marker == _DHT:
-            _parse_dht(payload, dc_tables, ac_tables)
+            if not _parse_dht(payload, dc_tables, ac_tables):
+                return None
         elif marker == _DRI and len(payload) >= 2:
             (restart_interval,) = struct.unpack(">H", payload[:2])
         elif marker in _SOF_BASELINE:
@@ -205,16 +206,23 @@ def decode_jpeg_dc_grid(data: bytes) -> list[list[float]] | None:
     if any(cid not in comp_map for cid, _, _ in scan_comps):
         return None
 
-    max_h = max(c[1] for c in components)
-    max_v = max(c[2] for c in components)
-    mcu_cols = (width + max_h * 8 - 1) // (max_h * 8)
-    mcu_rows = (height + max_v * 8 - 1) // (max_v * 8)
-    if mcu_cols == 0 or mcu_rows == 0 or mcu_cols * mcu_rows > _MAX_MCUS:
-        return None
-
     # Resolve luma (first frame component) parameters.
     luma_cid, luma_h, luma_v, luma_tq = components[0]
     luma_q0 = float(qt_dc.get(luma_tq, 16))
+    non_interleaved = len(scan_comps) == 1
+    if non_interleaved:
+        luma_h = 1
+        luma_v = 1
+        mcu_cols = (width + 7) // 8
+        mcu_rows = (height + 7) // 8
+    else:
+        max_h = max(c[1] for c in components)
+        max_v = max(c[2] for c in components)
+        mcu_cols = (width + max_h * 8 - 1) // (max_h * 8)
+        mcu_rows = (height + max_v * 8 - 1) // (max_v * 8)
+    if mcu_cols == 0 or mcu_rows == 0 or mcu_cols * mcu_rows > _MAX_MCUS:
+        return None
+
     grid_w = mcu_cols * luma_h
     grid_h = mcu_rows * luma_v
     grid = [[0.0] * grid_w for _ in range(grid_h)]
@@ -228,7 +236,7 @@ def decode_jpeg_dc_grid(data: bytes) -> list[list[float]] | None:
             return None
         _idx, h, v, _tq = comp_map[cid]
         # Single-component scan uses 1x1 sampling per MCU.
-        if len(scan_comps) == 1:
+        if non_interleaved:
             h, v = 1, 1
         plan.append((cid, h, v, dc_t, ac_t, cid == luma_cid))
 
@@ -319,7 +327,7 @@ def _parse_dht(
     payload: bytes,
     dc_tables: dict[int, _HuffTable],
     ac_tables: dict[int, _HuffTable],
-) -> None:
+) -> bool:
     pos = 0
     while pos + 17 <= len(payload):
         tc_th = payload[pos]
@@ -329,24 +337,30 @@ def _parse_dht(
         total = sum(counts)
         pos += 17
         if pos + total > len(payload):
-            break
+            return False
         symbols = payload[pos : pos + total]
         pos += total
         table = _build_huff_table(counts, symbols)
+        if table is None:
+            return False
         if tc == 0:
             dc_tables[th] = table
         elif tc == 1:
             ac_tables[th] = table
+    return pos == len(payload)
 
 
-def _build_huff_table(counts: bytes, symbols: bytes) -> _HuffTable:
+def _build_huff_table(counts: bytes, symbols: bytes) -> _HuffTable | None:
     fast: list[tuple[int, int] | None] = [None] * 256
     by_len: list[dict[int, int]] = [{} for _ in range(17)]
     code = 0
     sym_idx = 0
     for length in range(1, 17):
         cnt = counts[length - 1]
+        limit = 1 << length
         for _ in range(cnt):
+            if code >= limit or sym_idx >= len(symbols):
+                return None
             sym = symbols[sym_idx]
             sym_idx += 1
             if length <= 8:

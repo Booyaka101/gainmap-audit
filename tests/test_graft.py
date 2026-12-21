@@ -434,3 +434,14 @@ def test_cli_graft_table_json_overwrite_and_exit_codes(tmp_path, capsys):
     code_inplace = cli.main(["graft", str(out), "-o", str(out), "--overwrite"])
     capsys.readouterr()
     assert code_inplace == cli.EXIT_USAGE
+
+    # Hardlink alias of source must also be refused in place even with --overwrite.
+    src_copy = tmp_path / "src_copy.jpg"
+    src_copy.write_bytes(src.read_bytes())
+    hardlink = tmp_path / "src_hardlink.jpg"
+    hardlink.hardlink_to(src_copy)
+    with pytest.raises(graft.GraftError, match="in place"):
+        graft.graft(src_copy, hardlink, overwrite=True)
+    code_hl = cli.main(["graft", str(src_copy), "-o", str(hardlink), "--overwrite"])
+    capsys.readouterr()
+    assert code_hl == cli.EXIT_USAGE

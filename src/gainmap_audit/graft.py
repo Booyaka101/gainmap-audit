@@ -300,6 +300,16 @@ class GraftResult:
         return data
 
 
+def is_same_file(left: Path, right: Path) -> bool:
+    """Return True if ``left`` and ``right`` refer to the same file (including hard links)."""
+    try:
+        if left.exists() and right.exists() and left.samefile(right):
+            return True
+    except OSError:
+        pass
+    return left.resolve() == right.resolve()
+
+
 def graft(
     source: str | os.PathLike[str],
     output: str | os.PathLike[str],
@@ -316,7 +326,7 @@ def graft(
     out_path = Path(output)
     if not src_path.is_file():
         raise GraftError(f"source file not found: {src_path}")
-    if src_path.resolve() == out_path.resolve():
+    if is_same_file(src_path, out_path):
         raise GraftError("refusing to modify source in place; choose a distinct --output path")
     if not out_path.parent.is_dir():
         raise GraftError(f"output parent directory does not exist: {out_path.parent}")
