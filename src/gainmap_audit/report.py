@@ -8,7 +8,8 @@ import json
 from collections import Counter
 from typing import Any, TextIO
 
-from .detect import FileReport
+from .detect import ORIENTATION_MISMATCH, FileReport
+from .graft import GraftResult
 from .pairing import Diff
 
 _CHECK_HEADERS = ("STATE", "PATH", "SIZE", "RULES", "ERROR")
@@ -16,16 +17,20 @@ _DIFF_HEADERS = ("VERDICT", "PAIR", "STATE")
 
 
 def write_check_table(reports: list[FileReport], out: TextIO) -> None:
-    rows = [
-        (
-            r.state.upper(),
-            str(r.path),
-            "" if r.error else str(r.size),
-            ",".join(r.rules_fired) or "-",
-            r.error or "",
+    rows = []
+    for r in reports:
+        rules = list(r.rules_fired)
+        if r.orientation_mismatch is not None:
+            rules.append(ORIENTATION_MISMATCH)
+        rows.append(
+            (
+                r.state.upper(),
+                str(r.path),
+                "" if r.error else str(r.size),
+                ",".join(rules) or "-",
+                r.error or "",
+            )
         )
-        for r in reports
-    ]
     _write_table(out, _CHECK_HEADERS, rows)
     counts = Counter(r.state for r in reports)
     out.write(_summary_line(len(reports), "file", counts) + "\n")
@@ -75,19 +80,42 @@ def check_json(reports: list[FileReport]) -> dict[str, Any]:
 
 
 def diff_json(diffs: list[Diff]) -> dict[str, Any]:
-    return {
-        "pairs": [
-            {
-                "stem": d.stem,
-                "verdict": d.verdict,
-                "source": d.source.as_dict() if d.source else None,
-                "export": d.export.as_dict() if d.export else None,
-                "extra_exports": [e.as_dict() for e in d.extra_exports],
-                "extra_sources": [e.as_dict() for e in d.extra_sources],
-            }
-            for d in diffs
-        ]
-    }
+    pairs = []
+    for d in diffs:
+        entry: dict[str, Any] = {
+            "stem": d.stem,
+            "verdict": d.verdict,
+            "match_method": d.match_method,
+            "source": d.source.as_dict() if d.source else None,
+            "export": d.export.as_dict() if d.export else None,
+            "extra_exports": [e.as_dict() for e in d.extra_exports],
+            "extra_sources": [e.as_dict() for e in d.extra_sources],
+        }
+        if d.dhash_distance is not None:
+            entry["dhash_distance"] = d.dhash_distance
+        pairs.append(entry)
+    return {"pairs": pairs}
+
+
+def graft_json(result: GraftResult) -> dict[str, Any]:
+    return {"graft": result.as_dict()}
+
+
+def write_graft_summary(result: GraftResult, out: TextIO) -> None:
+    out.write(
+        f"GRAFTED  {result.input_path} -> {result.output_path}\n"
+        f"  state:           {result.before_state} -> {result.after_state} "
+        f"(rules: {','.join(result.after_rules_fired)})\n"
+        f"  metadata:        {result.metadata_source} "
+        f"(headroom: {result.headroom_stops:.3f} stops)\n"
+        f"  primary sha256:  {result.primary_sha256} (verified)\n"
+    )
+    if result.gainmap_sha256 is not None:
+        out.write(f"  gainmap sha256:  {result.gainmap_sha256} (verified)\n")
+    if result.mdat_sha256 is not None:
+        out.write(f"  mdat sha256:     {result.mdat_sha256} (verified)\n")
+    if result.orientation_warning is not None:
+        out.write(f"  warning:         {result.orientation_warning}\n")
 
 
 def write_json(data: dict[str, Any], out: TextIO) -> None:

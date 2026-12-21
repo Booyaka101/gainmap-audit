@@ -11,6 +11,7 @@ import struct
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
+from . import exif
 from .reader import FileWindow
 
 MAX_PAYLOAD = 1 << 20
@@ -61,6 +62,35 @@ class ItemReference:
 
 
 @dataclass(frozen=True)
+class IlocExtent:
+    index: int
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class IlocItem:
+    item_id: int
+    construction_method: int
+    data_ref_index: int
+    base_offset: int
+    extents: tuple[IlocExtent, ...]
+
+
+@dataclass(frozen=True)
+class IlocBox:
+    version: int
+    offset_size: int
+    length_size: int
+    base_offset_size: int
+    index_size: int
+    items: tuple[IlocItem, ...]
+
+    def get(self, item_id: int) -> IlocItem | None:
+        return next((i for i in self.items if i.item_id == item_id), None)
+
+
+@dataclass(frozen=True)
 class MetaBox:
     offset: int
     primary_item: int | None
@@ -70,6 +100,14 @@ class MetaBox:
     # aux_type string -> item_ids that carry it via a real ipco/ipma association,
     # in ipma entry order. Empty when the file has no ipma (or it didn't parse).
     aux_type_items: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    item_dimensions: dict[int, tuple[int, int]] = field(default_factory=dict)
+    item_rotations: dict[int, int] = field(default_factory=dict)
+    item_mirrors: dict[int, int] = field(default_factory=dict)
+    iloc: IlocBox | None = None
+    idat_offset: int | None = None
+    idat_size: int = 0
+    ipco_types: tuple[str, ...] = ()
+    ipma_associations: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
     def items_of_type(self, item_type: str) -> tuple[ItemInfo, ...]:
         return tuple(i for i in self.items if i.item_type == item_type)
@@ -186,6 +224,9 @@ def read_meta(win: FileWindow) -> MetaBox | None:
     aux_types: list[str] = []
     properties: tuple[Box, ...] = ()
     associations: dict[int, tuple[int, ...]] = {}
+    iloc: IlocBox | None = None
+    idat_offset: int | None = None
+    idat_size: int = 0
 
     for box in walk(win, start, end, depth=1):
         if box.type == "pitm":
@@ -204,8 +245,15 @@ def read_meta(win: FileWindow) -> MetaBox | None:
             properties = tuple(iter_boxes(win, box.body_offset, box.offset + box.size))
         elif box.type == "ipma":
             associations.update(_parse_ipma(box.payload))
+        elif box.type == "iloc":
+            iloc = parse_iloc(box.payload)
+        elif box.type == "idat":
+            idat_offset = box.body_offset
+            idat_size = box.size - box.header_size
 
-    aux_type_items = _resolve_aux_associations(properties, associations)
+    aux_type_items, item_dims, item_rots, item_mirrors = _resolve_property_associations(
+        properties, associations
+    )
     return MetaBox(
         meta.offset,
         primary,
@@ -213,24 +261,52 @@ def read_meta(win: FileWindow) -> MetaBox | None:
         references,
         tuple(aux_types),
         aux_type_items,
+        item_dims,
+        item_rots,
+        item_mirrors,
+        iloc,
+        idat_offset,
+        idat_size,
+        tuple(p.type for p in properties),
+        associations,
     )
 
 
-def _resolve_aux_associations(
+def _resolve_property_associations(
     properties: tuple[Box, ...], associations: dict[int, tuple[int, ...]]
-) -> dict[str, tuple[int, ...]]:
-    result: dict[str, list[int]] = {}
+) -> tuple[
+    dict[str, tuple[int, ...]],
+    dict[int, tuple[int, int]],
+    dict[int, int],
+    dict[int, int],
+]:
+    aux_result: dict[str, list[int]] = {}
+    dims: dict[int, tuple[int, int]] = {}
+    rotations: dict[int, int] = {}
+    mirrors: dict[int, int] = {}
     for item_id, indices in associations.items():
         for index in indices:
             if not 1 <= index <= len(properties):
                 continue
             prop = properties[index - 1]
-            if prop.type != "auxC":
-                continue
-            aux_type = _parse_auxc(prop.payload)
-            if aux_type:
-                result.setdefault(aux_type, []).append(item_id)
-    return {aux_type: tuple(item_ids) for aux_type, item_ids in result.items()}
+            if prop.type == "auxC":
+                aux_type = _parse_auxc(prop.payload)
+                if aux_type:
+                    aux_result.setdefault(aux_type, []).append(item_id)
+            elif prop.type == "ispe" and len(prop.payload) >= 12:
+                w, h = struct.unpack(">II", prop.payload[4:12])
+                if w > 0 and h > 0:
+                    dims[item_id] = (w, h)
+            elif prop.type == "irot" and len(prop.payload) >= 1:
+                rotations[item_id] = (prop.payload[0] & 0x03) * 90
+            elif prop.type == "imir" and len(prop.payload) >= 1:
+                mirrors[item_id] = prop.payload[0] & 0x01
+    return (
+        {aux_type: tuple(item_ids) for aux_type, item_ids in aux_result.items()},
+        dims,
+        rotations,
+        mirrors,
+    )
 
 
 def _parse_ipma(payload: bytes) -> dict[int, tuple[int, ...]]:
@@ -360,18 +436,198 @@ def _fourcc(raw: bytes) -> str:
     return raw.decode("ascii")
 
 
+def parse_iloc(payload: bytes) -> IlocBox | None:
+    """Parse an ItemLocationBox (``iloc``, ISO/IEC 14496-12 8.11.3)."""
+    if len(payload) < 8:
+        return None
+    version = payload[0]
+    offset_size = payload[4] >> 4
+    length_size = payload[4] & 0x0F
+    base_offset_size = payload[5] >> 4
+    index_size = (payload[5] & 0x0F) if version in (1, 2) else 0
+    valid_sizes = {0, 4, 8}
+    if (
+        offset_size not in valid_sizes
+        or length_size not in valid_sizes
+        or base_offset_size not in valid_sizes
+        or index_size not in valid_sizes
+    ):
+        return None
+
+    pos = 6
+    id_width = 4 if version == 2 else 2
+    count_width = 4 if version == 2 else 2
+    if pos + count_width > len(payload):
+        return None
+    item_count = int.from_bytes(payload[pos : pos + count_width], "big")
+    pos += count_width
+
+    items: list[IlocItem] = []
+    for _ in range(item_count):
+        if pos + id_width > len(payload):
+            return None
+        item_id = int.from_bytes(payload[pos : pos + id_width], "big")
+        pos += id_width
+        construction_method = 0
+        if version in (1, 2):
+            if pos + 2 > len(payload):
+                return None
+            construction_method = int.from_bytes(payload[pos : pos + 2], "big") & 0x0F
+            pos += 2
+        if pos + 2 + base_offset_size + 2 > len(payload):
+            return None
+        data_ref_index = int.from_bytes(payload[pos : pos + 2], "big")
+        pos += 2
+        base_offset = (
+            int.from_bytes(payload[pos : pos + base_offset_size], "big")
+            if base_offset_size
+            else 0
+        )
+        pos += base_offset_size
+        extent_count = int.from_bytes(payload[pos : pos + 2], "big")
+        pos += 2
+        extents: list[IlocExtent] = []
+        extent_width = index_size + offset_size + length_size
+        for _ in range(extent_count):
+            if pos + extent_width > len(payload):
+                return None
+            ext_idx = (
+                int.from_bytes(payload[pos : pos + index_size], "big") if index_size else 0
+            )
+            pos += index_size
+            ext_off = (
+                int.from_bytes(payload[pos : pos + offset_size], "big") if offset_size else 0
+            )
+            pos += offset_size
+            ext_len = (
+                int.from_bytes(payload[pos : pos + length_size], "big") if length_size else 0
+            )
+            pos += length_size
+            extents.append(IlocExtent(ext_idx, ext_off, ext_len))
+        items.append(
+            IlocItem(item_id, construction_method, data_ref_index, base_offset, tuple(extents))
+        )
+    return IlocBox(version, offset_size, length_size, base_offset_size, index_size, tuple(items))
+
+
+def serialize_iloc(iloc: IlocBox) -> bytes:
+    """Serialize an :class:`IlocBox` into a complete ``iloc`` FullBox."""
+    out = bytearray()
+    out.append(((iloc.offset_size & 0x0F) << 4) | (iloc.length_size & 0x0F))
+    idx_nibble = (iloc.index_size & 0x0F) if iloc.version in (1, 2) else 0
+    out.append(((iloc.base_offset_size & 0x0F) << 4) | idx_nibble)
+    id_width = 4 if iloc.version == 2 else 2
+    count_width = 4 if iloc.version == 2 else 2
+    out.extend(len(iloc.items).to_bytes(count_width, "big"))
+    for item in iloc.items:
+        out.extend(item.item_id.to_bytes(id_width, "big"))
+        if iloc.version in (1, 2):
+            out.extend((item.construction_method & 0x0F).to_bytes(2, "big"))
+        out.extend(item.data_ref_index.to_bytes(2, "big"))
+        if iloc.base_offset_size:
+            out.extend(item.base_offset.to_bytes(iloc.base_offset_size, "big"))
+        out.extend(len(item.extents).to_bytes(2, "big"))
+        for ext in item.extents:
+            if iloc.version in (1, 2) and iloc.index_size:
+                out.extend(ext.index.to_bytes(iloc.index_size, "big"))
+            if iloc.offset_size:
+                out.extend(ext.offset.to_bytes(iloc.offset_size, "big"))
+            if iloc.length_size:
+                out.extend(ext.length.to_bytes(iloc.length_size, "big"))
+    return pack_full_box("iloc", iloc.version, 0, bytes(out))
+
+
+def read_item_data(
+    win: FileWindow, meta: MetaBox, item_id: int, max_bytes: int = MAX_PAYLOAD
+) -> bytes | None:
+    """Resolve an item's byte payload via ``iloc`` (file offset or ``idat``)."""
+    if meta.iloc is None:
+        return None
+    entry = meta.iloc.get(item_id)
+    if entry is None or not entry.extents:
+        return None
+    if entry.construction_method == 0:
+        anchor = 0
+    elif entry.construction_method == 1:
+        if meta.idat_offset is None:
+            return None
+        anchor = meta.idat_offset
+    else:
+        return None
+
+    chunks: list[bytes] = []
+    total = 0
+    for ext in entry.extents:
+        length = ext.length
+        if length <= 0 or total + length > max_bytes:
+            return None
+        abs_off = anchor + entry.base_offset + ext.offset
+        if abs_off < 0 or abs_off + length > win.size:
+            return None
+        chunk = win.read_at(abs_off, length)
+        if len(chunk) != length:
+            return None
+        chunks.append(chunk)
+        total += length
+    return b"".join(chunks)
+
+
+def read_item_exif(win: FileWindow, meta: MetaBox, target_item_id: int) -> exif.ExifInfo | None:
+    """Read and parse the ``Exif`` item linked via ``cdsc`` to ``target_item_id``."""
+    exif_ids = {i.item_id for i in meta.items if i.item_type == "Exif"}
+    for item_id in meta.references_to(target_item_id, "cdsc"):
+        if item_id not in exif_ids:
+            continue
+        blob = read_item_data(win, meta, item_id)
+        if not blob or len(blob) < 12:
+            continue
+        # ISO/IEC 23008-12 Annex A.2.1: 4-byte offset from byte 4 to TIFF header.
+        tiff_offset = struct.unpack(">I", blob[:4])[0]
+        if 4 + tiff_offset < len(blob):
+            info = exif.parse_exif(blob[4 + tiff_offset :])
+            if info is not None:
+                return info
+        info = exif.parse_exif(blob)
+        if info is not None:
+            return info
+    return None
+
+
+def pack_box(box_type: str, payload: bytes) -> bytes:
+    """Serialize a standard 32-bit-size ISOBMFF box."""
+    size = 8 + len(payload)
+    if size <= 0xFFFFFFFF:
+        return struct.pack(">I", size) + box_type.encode("ascii") + payload
+    return struct.pack(">I", 1) + box_type.encode("ascii") + struct.pack(">Q", size + 8) + payload
+
+
+def pack_full_box(box_type: str, version: int, flags: int, payload: bytes) -> bytes:
+    """Serialize an ISOBMFF FullBox (version + 24-bit flags + payload)."""
+    header = bytes([version & 0xFF]) + (flags & 0xFFFFFF).to_bytes(3, "big")
+    return pack_box(box_type, header + payload)
+
+
 __all__ = [
     "APPLE_GAIN_MAP_AUX",
     "TMAP_ITEM_TYPE",
     "Box",
     "BoxError",
+    "IlocBox",
+    "IlocExtent",
+    "IlocItem",
     "ItemInfo",
     "ItemReference",
     "MetaBox",
     "brands",
     "is_isobmff",
     "iter_boxes",
+    "pack_box",
+    "pack_full_box",
+    "parse_iloc",
+    "read_item_data",
+    "read_item_exif",
     "read_meta",
     "scan_meta_for",
+    "serialize_iloc",
     "walk",
 ]

@@ -11,6 +11,7 @@ import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from . import exif
 from .reader import FileWindow
 
 SOI = 0xD8
@@ -18,10 +19,12 @@ EOI = 0xD9
 SOS = 0xDA
 APP1 = 0xE1
 APP2 = 0xE2
+SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3})
 
 # Markers that carry no length field.
 STANDALONE = {0x01, SOI, EOI} | set(range(0xD0, 0xD8))
 
+EXIF_ID = b"Exif\x00\x00"
 XMP_ID = b"http://ns.adobe.com/xap/1.0/\x00"
 XMP_EXT_ID = b"http://ns.adobe.com/xmp/extension/\x00"
 MPF_ID = b"MPF\x00"
@@ -261,3 +264,72 @@ def _reassemble_extended(image: JpegImage) -> list[XmpPacket]:
 
 def _decode(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+
+
+def image_dimensions(image: JpegImage) -> tuple[int, int] | None:
+    """Return ``(width, height)`` from the image's SOF0..SOF3 marker, if present."""
+    for seg in image.segments:
+        if seg.marker in SOF_MARKERS and len(seg.payload) >= 5:
+            height, width = struct.unpack(">HH", seg.payload[1:5])
+            if width > 0 and height > 0:
+                return (width, height)
+    return None
+
+
+def read_exif(image: JpegImage) -> exif.ExifInfo | None:
+    """Parse EXIF metadata from the first valid EXIF APP1 segment of ``image``."""
+    for seg in image.app_segments(APP1, EXIF_ID):
+        info = exif.parse_exif(seg.payload[len(EXIF_ID) :])
+        if info is not None:
+            return info
+    return None
+
+
+def entropy_offset(image: JpegImage) -> int | None:
+    """Absolute byte offset immediately after the image's SOS segment header."""
+    for seg in reversed(image.segments):
+        if seg.marker == SOS:
+            return seg.offset + 4 + len(seg.payload)
+    return None
+
+
+def build_app_segment(marker: int, payload: bytes) -> bytes:
+    """Assemble a JPEG marker segment ``0xFF <marker> <length> <payload>``."""
+    length = len(payload) + 2
+    if length > 0xFFFF:
+        raise ValueError(f"JPEG segment payload too large ({len(payload)} bytes)")
+    return bytes([0xFF, marker]) + struct.pack(">H", length) + payload
+
+
+def build_mpf_app2(entries: list[tuple[int, int, int]], big_endian: bool = True) -> bytes:
+    """Build a spec-compliant CIPA DC-007 MPF APP2 segment.
+
+    ``entries`` is a list of ``(attribute, size, data_offset)`` tuples where
+    ``data_offset`` is relative to the MP Header (the TIFF header right after
+    ``MPF\\x00``); entry 0's ``data_offset`` is 0.
+    """
+    endian = ">" if big_endian else "<"
+    byte_order = b"MM" if big_endian else b"II"
+    tiff_header = byte_order + struct.pack(endian + "HI", 42, 8)
+
+    ifd_entry_count = 3
+    ifd_size = 2 + ifd_entry_count * 12 + 4
+    mp_entry_array_offset = 8 + ifd_size
+
+    version_entry = struct.pack(endian + "HHI", 0xB000, 7, 4) + b"0100"
+    count_entry = struct.pack(endian + "HHII", 0xB001, 4, 1, len(entries))
+    index_entry = struct.pack(
+        endian + "HHII", 0xB002, 7, len(entries) * 16, mp_entry_array_offset
+    )
+    ifd = (
+        struct.pack(endian + "H", ifd_entry_count)
+        + version_entry
+        + count_entry
+        + index_entry
+        + struct.pack(endian + "I", 0)
+    )
+    mp_entries = b"".join(
+        struct.pack(endian + "IIIHH", attribute, size, data_offset, 0, 0)
+        for attribute, size, data_offset in entries
+    )
+    return build_app_segment(APP2, MPF_ID + tiff_header + ifd + mp_entries)
