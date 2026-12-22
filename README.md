@@ -267,3 +267,7 @@ it is kept out of `tests/`.
 - `--verify-with-ultrahdr` only checks JPEGs, since that's what `ultrahdr_app`
   reads. It also needs a built `ultrahdr_app`, which libultrahdr does not ship
   as a release binary, so you have to build it yourself.
+
+## Support
+
+If gainmap-audit saves you from losing HDR gain maps in an edit round trip, you can support maintenance via [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
