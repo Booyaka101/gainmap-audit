@@ -44,6 +44,7 @@ Homepage = "https://github.com/Booyaka101/gainmap-audit"
 Repository = "https://github.com/Booyaka101/gainmap-audit"
 Changelog = "https://github.com/Booyaka101/gainmap-audit/blob/main/CHANGELOG.md"
 Issues = "https://github.com/Booyaka101/gainmap-audit/issues"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 gmaudit = "gainmap_audit.cli:main"
