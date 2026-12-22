@@ -1,0 +1,88 @@
+{
+  "title": "gainmap-audit",
+  "repo_slug": "gainmap-audit",
+  "category": "HDR MEDIA AUDIT",
+  "meta_right": "v0.2.0 · PYTHON 3.10+ · MIT",
+  "tagline": "Find photos whose HDR gain map was lost in an edit round trip. Audit, diff, and graft losslessly.",
+  "schematic": "media",
+  "status": "ok",
+  "metrics": [
+    ["DEPENDENCIES", "0 (stdlib only)"],
+    ["FORMATS", "JPEG / HEIC / AVIF"],
+    ["GAIN MAP RULES", "4 flavours + orphan"],
+    ["PYTHON MATRIX", "3.10 to 3.13 / 3 OS"]
+  ],
+  "buttons": [
+    {"label": "INSTALL VIA PYPI", "primary": true},
+    {"label": "RELEASE v0.2.0"},
+    {"label": "VIEW SOURCE"}
+  ],
+  "pipeline": [
+    {
+      "title": "Read",
+      "lines": ["JPEG / HEIC / AVIF", "Read-only FileWindow"]
+    },
+    {
+      "title": "Parse",
+      "lines": ["APP2, MPF, XMP, EXIF", "ISOBMFF meta/tmap/auxC"]
+    },
+    {
+      "title": "Classify",
+      "accent": true,
+      "lines": ["4 rules + orphaned", "Orientation checks"]
+    },
+    {
+      "title": "Pair & Diff",
+      "lines": ["stem, relpath, dHash", "EXIF timestamp match"]
+    },
+    {
+      "title": "Report / Graft",
+      "lines": ["Table, JSON, CSV, CI", "Lossless ISO 21496-1"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "PYTEST / LAB / CI MATRIX",
+    "rows": [
+      {
+        "label": "Real-file lab audit",
+        "pct": 1.0,
+        "value": "102 files, 0 problems",
+        "tone": "forest"
+      },
+      {
+        "label": "Unit & corpus tests",
+        "pct": 0.99,
+        "value": "170 pass, 1 skipped",
+        "tone": "forest"
+      },
+      {
+        "label": "CI matrix coverage",
+        "pct": 1.0,
+        "value": "12 jobs (3 OS x 4 Py)",
+        "tone": "neutral"
+      },
+      {
+        "label": "Detection coverage",
+        "pct": 0.85,
+        "value": "4 flavours + orphaned",
+        "tone": "accent"
+      }
+    ]
+  },
+  "demo": {
+    "title": "gainmap-audit · bash",
+    "lines": [
+      {"kind": "cmd", "text": "gmaudit diff photos/ export/"},
+      {"kind": "dim", "text": "VERDICT   PAIR                           STATE"},
+      {"kind": "accent", "text": "STRIPPED  IMG_0421.HEIC -> IMG_0421.jpg  apple-aux -> none"},
+      {"kind": "out", "text": "1 pair: 1 stripped"},
+      {"kind": "cmd", "text": "gmaudit check IMG_0421.HEIC"},
+      {"kind": "dim", "text": "STATE      PATH           SIZE    RULES      ERROR"},
+      {"kind": "ok", "text": "APPLE-AUX  IMG_0421.HEIC  238982  apple-aux"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "gainmap-audit"
+  }
+}
