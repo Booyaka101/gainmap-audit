@@ -1,6 +1,6 @@
 [package]
 name = "gainmap-audit"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Find photos whose HDR gain map was lost in an editing round trip"
