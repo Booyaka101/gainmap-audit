@@ -479,3 +479,79 @@ pub fn build_mpf_app2(entries: &[(u32, u32, u32)], big_endian: bool) -> Result<V
     }
     build_app_segment(APP2, &payload)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpf_round_trips_both_big_and_little_endian() {
+        for big_endian in [true, false] {
+            let seg = build_mpf_app2(&[(0x0003_0000, 1000, 0), (0, 250, 900)], big_endian).unwrap();
+            let parsed = parse_mpf(&seg[4..], 10).unwrap();
+            assert_eq!(parsed.big_endian, big_endian);
+            assert_eq!(parsed.count, 2);
+            assert_eq!(parsed.images.len(), 2);
+            assert_eq!(parsed.images[1].size, 250);
+            assert_eq!(parsed.images[1].offset, 14 + 900);
+            assert_eq!(parsed.gain_map_candidates().len(), 1);
+        }
+        assert!(is_mp_non_gainmap(0x010001));
+        assert!(!is_mp_non_gainmap(0));
+    }
+
+    #[test]
+    fn extended_xmp_reassembles_out_of_order_and_rejects_oversized_or_oob() {
+        let guid = *b"0123456789ABCDEF0123456789ABCDEF";
+        let part_a = b"<x>";
+        let part_b = b"</x>";
+        let total = (part_a.len() + part_b.len()) as u32;
+
+        let make_seg = |off: u32, tot: u32, body: &[u8]| {
+            let mut payload = XMP_EXT_ID.to_vec();
+            payload.extend_from_slice(&guid);
+            payload.extend_from_slice(&tot.to_be_bytes());
+            payload.extend_from_slice(&off.to_be_bytes());
+            payload.extend_from_slice(body);
+            Segment {
+                marker: APP1,
+                offset: 0,
+                payload,
+            }
+        };
+
+        let img = JpegImage {
+            index: 0,
+            offset: 0,
+            segments: vec![
+                make_seg(part_a.len() as u32, total, part_b),
+                make_seg(0, total, part_a),
+                make_seg(100, total, b"oob"),
+                make_seg(0, (MAX_EXTENDED_XMP + 1) as u32, b"big"),
+            ],
+        };
+        let pkts = collect_xmp(&img);
+        assert_eq!(pkts.len(), 1);
+        assert!(pkts[0].extended);
+        assert_eq!(pkts[0].text, "<x></x>");
+    }
+
+    #[test]
+    fn read_segments_handles_fill_bytes_and_rejects_malformed_streams() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let data = [0xFF, 0xD8, 0xFF, 0xFF, 0xDA, 0x00, 0x02, 0xFF, 0xD9];
+        std::fs::write(tmp.path(), data).unwrap();
+        let mut win = FileWindow::open(tmp.path()).unwrap();
+        let segs = read_segments(&mut win, 0).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].marker, SOS);
+
+        // Segment length < 2 rejected.
+        std::fs::write(tmp.path(), [0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01]).unwrap();
+        let mut win = FileWindow::open(tmp.path()).unwrap();
+        assert!(read_segments(&mut win, 0).is_err());
+
+        // Oversized APP segment payload rejected.
+        assert!(build_app_segment(APP2, &vec![0u8; 0xFFFE]).is_err());
+    }
+}

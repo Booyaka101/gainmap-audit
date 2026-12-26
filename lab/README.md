@@ -4,7 +4,7 @@ A real-file test environment. Not part of the package, not run by CI: it needs
 network access, third-party image libraries and a locally built libultrahdr,
 which is exactly why it lives outside `tests/`.
 
-The committed corpus in `tests/corpus/` is seven small files. This is 100+, and
+The committed corpus in `tests/corpus/` is twelve small files. This is 100+, and
 it is what found the `orphaned` false negative fixed in 0.1.2: an editor that
 re-encodes the primary image and copies the XMP across leaves a file whose
 metadata still names a gain map that is not there.

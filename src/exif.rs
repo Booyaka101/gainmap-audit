@@ -304,3 +304,139 @@ pub fn read_u64(buf: &[u8], off: usize) -> Option<u64> {
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_entry(buf: &mut Vec<u8>, tag: u16, typ: u16, count: u32, val: [u8; 4], be: bool) {
+        buf.extend_from_slice(
+            &(if be {
+                tag.to_be_bytes()
+            } else {
+                tag.to_le_bytes()
+            }),
+        );
+        buf.extend_from_slice(
+            &(if be {
+                typ.to_be_bytes()
+            } else {
+                typ.to_le_bytes()
+            }),
+        );
+        buf.extend_from_slice(
+            &(if be {
+                count.to_be_bytes()
+            } else {
+                count.to_le_bytes()
+            }),
+        );
+        buf.extend_from_slice(&val);
+    }
+
+    #[test]
+    fn apple_headroom_curve_covers_all_branches_and_clamps_zero() {
+        assert!((apple_headroom_stops(0.5, 0.005) - 1.7).abs() < 1e-9);
+        assert!((apple_headroom_stops(0.5, 1.0) - 1.5).abs() < 1e-9);
+        assert!((apple_headroom_stops(1.5, 0.005) - 1.95).abs() < 1e-9);
+        assert!((apple_headroom_stops(1.5, 1.0) - 1.3).abs() < 1e-9);
+        assert_eq!(apple_headroom_stops(1.5, 100.0), 0.0);
+    }
+
+    #[test]
+    fn parse_exif_supports_endianness_makernote_and_ifd1_thumbnail() {
+        for be in [true, false] {
+            let mut tiff = Vec::new();
+            tiff.extend_from_slice(if be { b"MM\x00*" } else { b"II*\x00" });
+            let u32b = |v: u32| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+            let u16b = |v: u16| if be { v.to_be_bytes() } else { v.to_le_bytes() };
+            let mut mn = APPLE_MAKERNOTE_PREFIX.to_vec();
+            mn.extend_from_slice(&[0, 0]);
+            mn.extend_from_slice(if be { b"MM" } else { b"II" });
+            // MakerNote IFD starts at offset 14: 2 entries -> 2 + 24 + 4 = 30 bytes, data at 44.
+            mn.extend_from_slice(&u16b(2));
+            push_entry(&mut mn, APPLE_TAG_HDR_GAIN, 10, 1, u32b(44), be);
+            push_entry(&mut mn, APPLE_TAG_HDR_HEADROOM, 10, 1, u32b(52), be);
+            mn.extend_from_slice(&u32b(0));
+            mn.extend_from_slice(&u32b(1)); // gain = 1/2
+            mn.extend_from_slice(&u32b(2));
+            mn.extend_from_slice(&u32b(1)); // headroom = 1/100
+            mn.extend_from_slice(&u32b(100));
+
+            let dt = b"2026:12:26 10:00:00\x00";
+            let thumb = b"\xff\xd8\xff\xd9";
+
+            // IFD0 at 8: 2 entries (Orientation=6, ExifIFD) -> size 2+24+4=30 -> ends at 38.
+            tiff.extend_from_slice(&u32b(8));
+            let exif_off = 38u32;
+            let ifd1_off = exif_off + 2 + 24 + 4;
+            let dt_off = ifd1_off + 2 + 24 + 4;
+            let mn_off = dt_off + dt.len() as u32;
+            let thumb_off = mn_off + mn.len() as u32;
+
+            tiff.extend_from_slice(&u16b(2));
+            let orient_raw = if be { [0, 6, 0, 0] } else { [6, 0, 0, 0] };
+            push_entry(&mut tiff, TAG_ORIENTATION, 3, 1, orient_raw, be);
+            push_entry(&mut tiff, TAG_EXIF_IFD, 4, 1, u32b(exif_off), be);
+            tiff.extend_from_slice(&u32b(ifd1_off));
+
+            tiff.extend_from_slice(&u16b(2));
+            push_entry(
+                &mut tiff,
+                TAG_DATETIME_ORIGINAL,
+                2,
+                dt.len() as u32,
+                u32b(dt_off),
+                be,
+            );
+            push_entry(
+                &mut tiff,
+                TAG_MAKERNOTE,
+                7,
+                mn.len() as u32,
+                u32b(mn_off),
+                be,
+            );
+            tiff.extend_from_slice(&u32b(0));
+
+            tiff.extend_from_slice(&u16b(2));
+            push_entry(
+                &mut tiff,
+                TAG_JPEG_INTERCHANGE_FORMAT,
+                4,
+                1,
+                u32b(thumb_off),
+                be,
+            );
+            push_entry(
+                &mut tiff,
+                TAG_JPEG_INTERCHANGE_LENGTH,
+                4,
+                1,
+                u32b(thumb.len() as u32),
+                be,
+            );
+            tiff.extend_from_slice(&u32b(0));
+
+            tiff.extend_from_slice(dt);
+            tiff.extend_from_slice(&mn);
+            tiff.extend_from_slice(thumb);
+
+            let info = parse_exif(&tiff).unwrap();
+            assert_eq!(info.orientation, Some(6));
+            assert_eq!(
+                info.datetime_original.as_deref(),
+                Some("2026:12:26 10:00:00")
+            );
+            assert_eq!(info.thumbnail.as_deref(), Some(thumb.as_slice()));
+            assert_eq!(info.apple_hdr_gain, Some(0.5));
+            assert_eq!(info.apple_hdr_headroom, Some(0.01));
+        }
+
+        // Out-of-range orientation (9) is ignored.
+        let mut bad = b"MM\x00*\x00\x00\x00\x08\x00\x01".to_vec();
+        push_entry(&mut bad, TAG_ORIENTATION, 3, 1, [0, 9, 0, 0], true);
+        bad.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(parse_exif(&bad).unwrap().orientation, None);
+    }
+}

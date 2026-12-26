@@ -485,8 +485,15 @@ fn attach_ultrahdr(reports: &mut [FileReport], tool: Option<&str>, err: &mut dyn
     if !has_target {
         return;
     }
-    let Ok(scratch) = tempfile::Builder::new().prefix("gmaudit-").tempdir() else {
-        return;
+    let scratch = match tempfile::Builder::new().prefix("gmaudit-").tempdir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "gmaudit: warning: failed to create temp directory for '{tool}': {e}, skipping verification"
+            );
+            return;
+        }
     };
     for r in reports.iter_mut() {
         if r.container == "jpeg" && r.state != detect::ERROR {
@@ -569,4 +576,63 @@ fn run_ultrahdr(binary: &Path, r: &FileReport, scratch: &Path, err: &mut dyn Wri
         );
     }
     theirs.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_fail_on_validates_tokens_and_rejects_unknown() {
+        let parsed = parse_fail_on("stripped, , orientation-mismatch").unwrap();
+        assert!(parsed.contains("stripped"));
+        assert!(parsed.contains(detect::ORIENTATION_MISMATCH));
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_fail_on("stripped,bogus").is_err());
+    }
+
+    #[test]
+    fn report_fails_checks_error_and_orientation_mismatch() {
+        let mut fail_on = HashSet::new();
+        fail_on.insert("stripped".to_string());
+        let mut r = FileReport {
+            path: PathBuf::from("a.jpg"),
+            state: detect::NONE.into(),
+            container: "jpeg".into(),
+            size: 10,
+            evidence: Vec::new(),
+            gain_map: None,
+            error: None,
+            rules_fired: Vec::new(),
+            ultrahdr: None,
+            orientation_mismatch: Some("rotated".into()),
+        };
+        assert!(!report_fails(&r, &fail_on));
+        fail_on.insert(detect::ORIENTATION_MISMATCH.into());
+        assert!(report_fails(&r, &fail_on));
+        fail_on.clear();
+        r.state = detect::ERROR.into();
+        assert!(report_fails(&r, &fail_on));
+    }
+
+    #[test]
+    fn attach_ultrahdr_warns_when_tool_is_missing() {
+        let mut reports = vec![FileReport {
+            path: PathBuf::from("a.jpg"),
+            state: detect::NONE.into(),
+            container: "jpeg".into(),
+            size: 10,
+            evidence: Vec::new(),
+            gain_map: None,
+            error: None,
+            rules_fired: Vec::new(),
+            ultrahdr: None,
+            orientation_mismatch: None,
+        }];
+        let mut err = Vec::new();
+        attach_ultrahdr(&mut reports, Some("definitely-missing-uhdr-tool"), &mut err);
+        let msg = String::from_utf8(err).unwrap();
+        assert!(msg.contains("warning"));
+        assert!(msg.contains("skipping verification"));
+    }
 }

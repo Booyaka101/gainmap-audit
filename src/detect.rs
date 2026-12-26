@@ -732,30 +732,30 @@ fn dimensions_transposed(p: Option<(u32, u32)>, g: Option<(u32, u32)>) -> bool {
     (pw > ph) != (gw > gh)
 }
 
-fn locate_jpeg_gain_map_image<'a>(
-    images: &'a [jpeg::JpegImage],
+pub fn locate_jpeg_gain_map_index(
+    images: &[jpeg::JpegImage],
     gain_map: Option<&GainMap>,
     index: Option<&jpeg::MpfIndex>,
-) -> Option<&'a jpeg::JpegImage> {
+) -> Option<usize> {
     if images.len() < 2 {
         return None;
     }
     if let Some(off) = gain_map.and_then(|g| g.offset) {
-        if let Some(m) = images[1..].iter().find(|i| i.offset == off) {
-            return Some(m);
+        if let Some(pos) = images[1..].iter().position(|i| i.offset == off) {
+            return Some(pos + 1);
         }
     }
     if let Some(idx) = index {
         let cand_offsets: HashSet<u64> =
             idx.gain_map_candidates().iter().map(|c| c.offset).collect();
-        if let Some(m) = images[1..]
+        if let Some(pos) = images[1..]
             .iter()
-            .find(|i| cand_offsets.contains(&i.offset))
+            .position(|i| cand_offsets.contains(&i.offset))
         {
-            return Some(m);
+            return Some(pos + 1);
         }
     }
-    images.get(1)
+    Some(1)
 }
 
 fn check_jpeg_orientation(
@@ -765,7 +765,8 @@ fn check_jpeg_orientation(
     index: Option<&jpeg::MpfIndex>,
 ) -> Option<String> {
     let primary = &images[0];
-    let secondary = locate_jpeg_gain_map_image(images, gain_map, index)?;
+    let gm_idx = locate_jpeg_gain_map_index(images, gain_map, index)?;
+    let secondary = &images[gm_idx];
     let pri_exif = jpeg::read_exif(primary);
     let sec_exif = jpeg::read_exif(secondary);
     let pri_orient = pri_exif.and_then(|e| e.orientation).unwrap_or(1);
@@ -854,4 +855,110 @@ fn check_isobmff_orientation(
         return Some(detail);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stub_img(index: usize, offset: u64) -> jpeg::JpegImage {
+        jpeg::JpegImage {
+            index,
+            offset,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn locate_jpeg_gain_map_index_prefers_offset_then_mpf_then_one() {
+        assert_eq!(
+            locate_jpeg_gain_map_index(&[stub_img(0, 0)], None, None),
+            None
+        );
+        let imgs = vec![stub_img(0, 0), stub_img(1, 100), stub_img(2, 500)];
+        let gm = GainMap {
+            source: "mpf".into(),
+            offset: Some(500),
+            length: None,
+            mime: "image/jpeg".into(),
+            item_id: None,
+        };
+        assert_eq!(locate_jpeg_gain_map_index(&imgs, Some(&gm), None), Some(2));
+
+        let mpf = jpeg::MpfIndex {
+            offset: 10,
+            big_endian: true,
+            count: 3,
+            images: vec![
+                jpeg::MpfImage {
+                    index: 0,
+                    attribute: 0x0003_0000,
+                    size: 100,
+                    data_offset: 0,
+                    offset: 0,
+                },
+                jpeg::MpfImage {
+                    index: 1,
+                    attribute: 0x0001_0001, // thumbnail: not a gain map candidate
+                    size: 400,
+                    data_offset: 90,
+                    offset: 100,
+                },
+                jpeg::MpfImage {
+                    index: 2,
+                    attribute: 0,
+                    size: 200,
+                    data_offset: 490,
+                    offset: 500,
+                },
+            ],
+        };
+        assert_eq!(locate_jpeg_gain_map_index(&imgs, None, Some(&mpf)), Some(2));
+        assert_eq!(locate_jpeg_gain_map_index(&imgs, None, None), Some(1));
+    }
+
+    #[test]
+    fn dimensions_transposed_ignores_squares_and_zeros() {
+        assert!(dimensions_transposed(
+            Some((4000, 3000)),
+            Some((1500, 2000))
+        ));
+        assert!(!dimensions_transposed(
+            Some((4000, 3000)),
+            Some((2000, 1500))
+        ));
+        assert!(!dimensions_transposed(Some((1000, 950)), Some((950, 1000))));
+        assert!(!dimensions_transposed(Some((0, 3000)), Some((1500, 2000))));
+        assert!(!dimensions_transposed(None, Some((1500, 2000))));
+    }
+
+    #[test]
+    fn rule_iso_jpeg_recognizes_pre_final_prefix_and_full_namespace() {
+        let mut f = Findings::new();
+        let pri = jpeg::JpegImage {
+            index: 0,
+            offset: 0,
+            segments: vec![jpeg::Segment {
+                marker: jpeg::APP2,
+                offset: 2,
+                payload: b"urn:iso:std:iso:ts:21496\x00".to_vec(),
+            }],
+        };
+        rule_iso_jpeg(&mut f, &pri);
+        let (state, gm, _) = f.resolve("JPEG");
+        assert_eq!(state, ISO_JPEG);
+        assert_eq!(gm.unwrap().source, "iso-app2-prefix");
+    }
+
+    #[test]
+    fn rule_ultrahdr_flags_missing_payload_as_orphaned() {
+        let mut f = Findings::new();
+        let pkt = xmp::Xmp::new(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/" hdrgm:Version="1.0"/>"#,
+        );
+        rule_ultrahdr(&mut f, &[stub_img(0, 0)], &[(20, pkt)], None);
+        let (state, gm, _) = f.resolve("JPEG");
+        assert_eq!(state, ORPHANED);
+        assert!(gm.is_none());
+    }
 }

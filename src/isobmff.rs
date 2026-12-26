@@ -405,7 +405,7 @@ fn parse_ipma(payload: &[u8]) -> Vec<(u32, Vec<u32>)> {
         pos += id_width;
         let assoc_count = payload[pos] as usize;
         pos += 1;
-        let mut indices = Vec::with_capacity(assoc_count);
+        let mut indices = Vec::new();
         for _ in 0..assoc_count {
             if pos + index_width > payload.len() {
                 break;
@@ -500,7 +500,7 @@ pub fn parse_iref(payload: &[u8]) -> Vec<ItemReference> {
         cursor += id_width;
         let count = read_u16(payload, cursor, true).unwrap_or(0) as usize;
         cursor += 2;
-        let mut to_ids = Vec::with_capacity(count);
+        let mut to_ids = Vec::new();
         for _ in 0..count {
             if cursor + id_width > pos + size {
                 break;
@@ -568,7 +568,7 @@ pub fn parse_iloc(payload: &[u8]) -> Option<IlocBox> {
     let item_count = read_be_int(payload, pos, count_width)? as usize;
     pos += count_width;
 
-    let mut items = Vec::with_capacity(item_count);
+    let mut items = Vec::new();
     for _ in 0..item_count {
         let item_id = read_be_int(payload, pos, id_width)? as u32;
         pos += id_width;
@@ -588,7 +588,7 @@ pub fn parse_iloc(payload: &[u8]) -> Option<IlocBox> {
         };
         let extent_count = read_be_int(payload, pos, 2)? as usize;
         pos += 2;
-        let mut extents = Vec::with_capacity(extent_count);
+        let mut extents = Vec::new();
         for _ in 0..extent_count {
             let index = if index_size > 0 {
                 let v = read_be_int(payload, pos, index_size as usize)?;
@@ -780,4 +780,125 @@ pub fn pack_full_box(box_type: &str, version: u8, flags: u32, payload: &[u8]) ->
     full.push((flags & 0xFF) as u8);
     full.extend_from_slice(payload);
     pack_box(box_type, &full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_counts_do_not_oom_or_panic() {
+        // iloc v2 with item_count = u32::MAX and empty body.
+        let mut iloc_huge_items = vec![2u8, 0, 0, 0, 0x44, 0x00];
+        iloc_huge_items.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_iloc(&iloc_huge_items).is_none());
+
+        // iloc v1 with 1 item claiming extent_count = u16::MAX.
+        let mut iloc_huge_ext = vec![1u8, 0, 0, 0, 0x44, 0x00];
+        iloc_huge_ext.extend_from_slice(&1u16.to_be_bytes()); // item_count
+        iloc_huge_ext.extend_from_slice(&1u16.to_be_bytes()); // item_id
+        iloc_huge_ext.extend_from_slice(&0u16.to_be_bytes()); // construction_method
+        iloc_huge_ext.extend_from_slice(&0u16.to_be_bytes()); // data_ref_index
+        iloc_huge_ext.extend_from_slice(&u16::MAX.to_be_bytes()); // extent_count
+        assert!(parse_iloc(&iloc_huge_ext).is_none());
+
+        // ipma with truncated assoc_count = 255.
+        let mut ipma_trunc = vec![0u8, 0, 0, 0];
+        ipma_trunc.extend_from_slice(&1u32.to_be_bytes());
+        ipma_trunc.extend_from_slice(&1u16.to_be_bytes());
+        ipma_trunc.push(255);
+        let ipma = parse_ipma(&ipma_trunc);
+        assert_eq!(ipma.len(), 1);
+        assert!(ipma[0].1.is_empty());
+
+        // iref claiming count = u16::MAX inside a minimal box.
+        let mut iref_trunc = vec![0u8, 0, 0, 0];
+        let mut dimg = Vec::new();
+        dimg.extend_from_slice(&1u16.to_be_bytes());
+        dimg.extend_from_slice(&u16::MAX.to_be_bytes());
+        iref_trunc.extend_from_slice(&pack_box("dimg", &dimg));
+        let refs = parse_iref(&iref_trunc);
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].to_ids.is_empty());
+
+        // iinf v1 claiming u32::MAX items with empty body.
+        let mut iinf_trunc = vec![1u8, 0, 0, 0];
+        iinf_trunc.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(parse_iinf(&iinf_trunc).is_empty());
+        assert!(parse_iinf(&[0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn iloc_v2_64bit_round_trips_and_pitm_handles_versions() {
+        let iloc = IlocBox {
+            version: 2,
+            offset_size: 8,
+            length_size: 4,
+            base_offset_size: 8,
+            index_size: 0,
+            items: vec![
+                IlocItem {
+                    item_id: 70_000,
+                    construction_method: 0,
+                    data_ref_index: 0,
+                    base_offset: 0x1_0000_0020,
+                    extents: vec![IlocExtent {
+                        index: 0,
+                        offset: 64,
+                        length: 512,
+                    }],
+                },
+                IlocItem {
+                    item_id: 70_001,
+                    construction_method: 1,
+                    data_ref_index: 0,
+                    base_offset: 0,
+                    extents: vec![IlocExtent {
+                        index: 0,
+                        offset: 12,
+                        length: 62,
+                    }],
+                },
+            ],
+        };
+        let boxed = serialize_iloc(&iloc);
+        let parsed = parse_iloc(&boxed[8..]).unwrap();
+        assert_eq!(parsed.version, 2);
+        assert_eq!(parsed.offset_size, 8);
+        assert_eq!(parsed.items[0].item_id, 70_000);
+        assert_eq!(parsed.items[0].base_offset, 0x1_0000_0020);
+        assert_eq!(parsed.items[1].construction_method, 1);
+
+        assert_eq!(parse_pitm(&[0, 0, 0, 0, 0]), None);
+        assert_eq!(parse_pitm(&[0, 0, 0, 0, 0, 7]), Some(7));
+        assert_eq!(parse_pitm(&[1, 0, 0, 0, 0, 1, 0, 2]), Some(0x10002));
+    }
+
+    #[test]
+    fn iter_boxes_stops_on_malformed_sizes_and_fourcc_rejects_non_ascii() {
+        assert_eq!(fourcc(b"tmap"), "tmap");
+        assert_eq!(fourcc(b"tm\xffp"), "");
+        assert_eq!(fourcc(b"tm"), "");
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        // First box valid (12 B), second box claims size=4 (< header_size 8).
+        let mut raw = pack_box("ftyp", b"avif");
+        raw.extend_from_slice(&4u32.to_be_bytes());
+        raw.extend_from_slice(b"meta");
+        std::fs::write(tmp.path(), &raw).unwrap();
+        let mut win = FileWindow::open(tmp.path()).unwrap();
+        let size = win.size;
+        let boxes = iter_boxes(&mut win, 0, size).unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].box_type, "ftyp");
+
+        // Extended size=1 header truncated to 12 bytes total.
+        let mut ext_trunc = vec![0, 0, 0, 1];
+        ext_trunc.extend_from_slice(b"mdat");
+        ext_trunc.extend_from_slice(&[0u8; 4]);
+        std::fs::write(tmp.path(), &ext_trunc).unwrap();
+        let mut win = FileWindow::open(tmp.path()).unwrap();
+        let size = win.size;
+        assert!(iter_boxes(&mut win, 0, size).unwrap().is_empty());
+    }
 }

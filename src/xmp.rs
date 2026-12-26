@@ -154,7 +154,7 @@ fn find_qualified_attr(text: &str, qualified: &str) -> Option<String> {
             continue;
         }
         let content = &rest[quote.len_utf8()..];
-        if let Some(end) = content.find(['"', '\'']) {
+        if let Some(end) = content.find(quote) {
             return Some(content[..end].to_string());
         }
     }
@@ -168,7 +168,19 @@ fn find_qualified_element(text: &str, qualified: &str) -> Option<String> {
     while let Some(rel) = text[from..].find(&open) {
         let start = from + rel;
         let after_open = start + open.len();
+        let next_ch = text[after_open..].chars().next()?;
+        if next_ch != '>' && next_ch != '/' && !next_ch.is_whitespace() {
+            from = after_open;
+            continue;
+        }
         let gt_rel = text[after_open..].find('>')?;
+        if text[after_open..after_open + gt_rel]
+            .trim_end()
+            .ends_with('/')
+        {
+            from = after_open + gt_rel + 1;
+            continue;
+        }
         let content_start = after_open + gt_rel + 1;
         if let Some(close_rel) = text[content_start..].find(&close) {
             return Some(
@@ -207,4 +219,71 @@ fn split_container_items<'a>(text: &'a str, container_prefixes: &[String]) -> Ve
         return chunks;
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespace_prefix_collision_and_custom_prefix() {
+        let doc = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:Description
+                xmlns:hdrgm="http://example.com/other/"
+                xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/"
+                hdrgm:Version="9.9"
+                g:Version="1.0"
+                g:GainMapMax="2.5"/>
+        </x:xmpmeta>"#;
+        let pkt = Xmp::new(doc);
+        assert!(pkt.declares(HDRGM_NS));
+        assert_eq!(pkt.prefixes_for(HDRGM_NS), vec!["g".to_string()]);
+        assert_eq!(pkt.get(HDRGM_NS, "Version").as_deref(), Some("1.0"));
+        assert_eq!(pkt.get(HDRGM_NS, "GainMapMax").as_deref(), Some("2.5"));
+    }
+
+    #[test]
+    fn undeclared_default_prefix_works_when_unclaimed() {
+        let pkt = Xmp::new(r#"<rdf:Description hdrgm:Version="1.0"/>"#);
+        assert!(!pkt.declares(HDRGM_NS));
+        assert_eq!(pkt.get(HDRGM_NS, "Version").as_deref(), Some("1.0"));
+    }
+
+    #[test]
+    fn attribute_quotes_match_opening_delimiter_and_prevent_prefix_collisions() {
+        let pkt = Xmp::new(
+            r#"<rdf:Description my_hdrgm:Version="bad" hdrgm:Version='1"0' hdrgm:Unclosed="abc/>"#,
+        );
+        assert_eq!(pkt.get(HDRGM_NS, "Version").as_deref(), Some("1\"0"));
+        assert_eq!(pkt.get(HDRGM_NS, "Unclosed"), None);
+    }
+
+    #[test]
+    fn element_lookup_checks_delimiter_and_skips_self_closing_tags() {
+        let pkt = Xmp::new(
+            r#"<rdf:Description><hdrgm:GainMapMaxFoo>9.0</hdrgm:GainMapMaxFoo><hdrgm:GainMapMax/><hdrgm:GainMapMax >2.25</hdrgm:GainMapMax></rdf:Description>"#,
+        );
+        assert_eq!(pkt.get(HDRGM_NS, "GainMapMax").as_deref(), Some("2.25"));
+    }
+
+    #[test]
+    fn container_items_parse_gain_map_and_ignore_non_numeric_length() {
+        let doc = r#"<rdf:Description
+            xmlns:Container="http://ns.google.com/photos/1.0/container/"
+            xmlns:Item="http://ns.google.com/photos/1.0/container/item/">
+            <Container:Directory><rdf:Seq>
+                <rdf:li><Container:Item Item:Semantic="Primary" Item:Mime="image/jpeg"/></rdf:li>
+                <rdf:li><Container:Item Item:Semantic="GainMap" Item:Mime="image/jpeg" Item:Length="4096"/></rdf:li>
+                <rdf:li><Container:Item Item:Semantic="Other" Item:Mime="image/jpeg" Item:Length="12x"/></rdf:li>
+            </rdf:Seq></Container:Directory>
+        </rdf:Description>"#;
+        let pkt = Xmp::new(doc);
+        let items = pkt.container_items();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[2].length, None);
+        let gm = pkt.gain_map_item().unwrap();
+        assert_eq!(gm.semantic, "GainMap");
+        assert_eq!(gm.mime, "image/jpeg");
+        assert_eq!(gm.length, Some(4096));
+    }
 }

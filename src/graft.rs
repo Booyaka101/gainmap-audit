@@ -438,7 +438,9 @@ fn graft_jpeg(
         ));
     }
 
-    let gm_idx = pick_jpeg_gain_map_index(&images, before, mpf_index.as_ref());
+    let gm_idx =
+        detect::locate_jpeg_gain_map_index(&images, before.gain_map.as_ref(), mpf_index.as_ref())
+            .unwrap_or(1);
     let slices = slice_jpeg_images(&raw, &images);
     let before_pri_sha = sha256_jpeg_entropy(slices[0], &images[0])?;
     let before_gm_sha = sha256_jpeg_entropy(slices[gm_idx], &images[gm_idx])?;
@@ -538,29 +540,6 @@ fn graft_jpeg(
         headroom_stops: metadata.alternate_hdr_headroom,
         orientation_warning: after_report.orientation_mismatch,
     })
-}
-
-fn pick_jpeg_gain_map_index(
-    images: &[jpeg::JpegImage],
-    report: &FileReport,
-    mpf_index: Option<&jpeg::MpfIndex>,
-) -> usize {
-    if let Some(off) = report.gain_map.as_ref().and_then(|g| g.offset) {
-        if let Some(pos) = images[1..].iter().position(|i| i.offset == off) {
-            return pos + 1;
-        }
-    }
-    if let Some(idx) = mpf_index {
-        let cand_offsets: HashSet<u64> =
-            idx.gain_map_candidates().iter().map(|c| c.offset).collect();
-        if let Some(pos) = images[1..]
-            .iter()
-            .position(|i| cand_offsets.contains(&i.offset))
-        {
-            return pos + 1;
-        }
-    }
-    1
 }
 
 fn slice_jpeg_images<'a>(raw: &'a [u8], images: &[jpeg::JpegImage]) -> Vec<&'a [u8]> {
@@ -681,7 +660,7 @@ fn rebuild_jpeg_primary(
     mpf_index: Option<&jpeg::MpfIndex>,
     secondary_sizes: &[usize],
     gm_idx: usize,
-    _new_gm_size: usize,
+    new_gm_size: usize,
 ) -> Result<Vec<u8>, GraftError> {
     let mpf_seg = primary
         .app_segments(jpeg::APP2, jpeg::MPF_ID)
@@ -709,7 +688,7 @@ fn rebuild_jpeg_primary(
             rel_off + 4 + seg.payload.len()
         };
         let seg_bytes = if seg.marker == jpeg::APP1 && seg.payload.starts_with(jpeg::XMP_ID) {
-            patch_xmp_gainmap_length(&seg.payload, _new_gm_size)?
+            patch_xmp_gainmap_length(&seg.payload, new_gm_size)?
         } else {
             primary_bytes[rel_off..seg_end].to_vec()
         };
@@ -773,7 +752,9 @@ fn rebuild_jpeg_primary(
 }
 
 fn patch_xmp_gainmap_length(app1_payload: &[u8], new_length: usize) -> Result<Vec<u8>, GraftError> {
-    let body = &app1_payload[jpeg::XMP_ID.len()..];
+    let body = app1_payload
+        .strip_prefix(jpeg::XMP_ID)
+        .ok_or_else(|| GraftError("XMP APP1 segment missing identifier".into()))?;
     let has_trailing_nul = body.ends_with(&[0]);
     let trimmed = match body.iter().rposition(|&b| b != 0) {
         Some(idx) => &body[..=idx],
@@ -922,6 +903,8 @@ fn graft_isobmff(
                         "ISOBMFF primary/gain-map iloc item SHA-256 invariance check failed".into(),
                     ));
                 }
+            }
+            if meta.iloc.is_some() {
                 let resolved_tmap = isobmff::read_item_data(
                     &mut after_win,
                     &after_meta,
@@ -1116,10 +1099,15 @@ fn rebuild_isobmff_meta(
             .read_at(child.offset, child.size as usize)
             .map_err(|e| GraftError(e.to_string()))?;
         match child.box_type.as_str() {
-            "iinf" => new_children.push(patch_iinf(&child.payload, tmap_id)),
+            "iinf" => new_children.push(patch_iinf(&child.payload, tmap_id)?),
             "iref" => {
                 saw_iref = true;
-                new_children.push(patch_iref(&child.payload, tmap_id, primary_id, gain_map_id));
+                new_children.push(patch_iref(
+                    &child.payload,
+                    tmap_id,
+                    primary_id,
+                    gain_map_id,
+                )?);
             }
             "iprp" => new_children.push(patch_iprp(win, child, meta, primary_id, tmap_id)?),
             "grpl" => {
@@ -1211,16 +1199,27 @@ fn pack_meta(prefix: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
     isobmff::pack_box("meta", &body)
 }
 
-fn patch_iinf(payload: &[u8], tmap_id: u32) -> Vec<u8> {
+fn patch_iinf(payload: &[u8], tmap_id: u32) -> Result<Vec<u8>, GraftError> {
+    if payload.len() < 4 {
+        return Err(GraftError("truncated iinf box header".into()));
+    }
     let version = payload[0];
     let flags = ((payload[1] as u32) << 16) | ((payload[2] as u32) << 8) | payload[3] as u32;
     let (count, existing_start) = if version == 0 {
-        (exif::read_u16(payload, 4, true).unwrap_or(0) as u32, 6)
+        let c = exif::read_u16(payload, 4, true)
+            .ok_or_else(|| GraftError("truncated iinf v0 entry count".into()))?;
+        (c as u32, 6)
     } else {
-        (exif::read_u32(payload, 4, true).unwrap_or(0), 8)
+        let c = exif::read_u32(payload, 4, true)
+            .ok_or_else(|| GraftError("truncated iinf v1 entry count".into()))?;
+        (c, 8)
     };
-    let existing = &payload[existing_start..];
-    let new_count = count + 1;
+    let existing = payload
+        .get(existing_start..)
+        .ok_or_else(|| GraftError("truncated iinf box payload".into()))?;
+    let new_count = count
+        .checked_add(1)
+        .ok_or_else(|| GraftError("iinf entry count overflow".into()))?;
     let out_version = if version > 0 || new_count > 0xFFFF || tmap_id > 0xFFFF {
         1
     } else {
@@ -1245,7 +1244,7 @@ fn patch_iinf(payload: &[u8], tmap_id: u32) -> Vec<u8> {
     }
     body.extend_from_slice(existing);
     body.extend_from_slice(&new_infe);
-    isobmff::pack_full_box("iinf", out_version, flags, &body)
+    Ok(isobmff::pack_full_box("iinf", out_version, flags, &body))
 }
 
 fn push_id(out: &mut Vec<u8>, id: u32, width: usize) {
@@ -1265,19 +1264,27 @@ fn build_dimg_entry(tmap_id: u32, primary_id: u32, gain_map_id: u32, width: usiz
     isobmff::pack_box("dimg", &payload)
 }
 
-fn patch_iref(payload: &[u8], tmap_id: u32, primary_id: u32, gain_map_id: u32) -> Vec<u8> {
+fn patch_iref(
+    payload: &[u8],
+    tmap_id: u32,
+    primary_id: u32,
+    gain_map_id: u32,
+) -> Result<Vec<u8>, GraftError> {
+    if payload.len() < 4 {
+        return Err(GraftError("truncated iref box header".into()));
+    }
     let version = payload[0];
     let flags = ((payload[1] as u32) << 16) | ((payload[2] as u32) << 8) | payload[3] as u32;
     let max_id = tmap_id.max(primary_id).max(gain_map_id);
     if version == 0 && max_id <= 0xFFFF {
         let mut body = payload[4..].to_vec();
         body.extend_from_slice(&build_dimg_entry(tmap_id, primary_id, gain_map_id, 2));
-        return isobmff::pack_full_box("iref", 0, flags, &body);
+        return Ok(isobmff::pack_full_box("iref", 0, flags, &body));
     }
     if version > 0 {
         let mut body = payload[4..].to_vec();
         body.extend_from_slice(&build_dimg_entry(tmap_id, primary_id, gain_map_id, 4));
-        return isobmff::pack_full_box("iref", version, flags, &body);
+        return Ok(isobmff::pack_full_box("iref", version, flags, &body));
     }
     let mut upgraded = Vec::new();
     for r in isobmff::parse_iref(payload) {
@@ -1290,7 +1297,7 @@ fn patch_iref(payload: &[u8], tmap_id: u32, primary_id: u32, gain_map_id: u32) -
         upgraded.extend_from_slice(&isobmff::pack_box(&r.ref_type, &p));
     }
     upgraded.extend_from_slice(&build_dimg_entry(tmap_id, primary_id, gain_map_id, 4));
-    isobmff::pack_full_box("iref", 1, flags, &upgraded)
+    Ok(isobmff::pack_full_box("iref", 1, flags, &upgraded))
 }
 
 fn build_iref(tmap_id: u32, primary_id: u32, gain_map_id: u32) -> Vec<u8> {
@@ -1341,7 +1348,7 @@ fn patch_iprp(
     let mut patched = false;
     for child in &children {
         if child.box_type == "ipma" && !patched && child.payload.len() >= 8 {
-            rebuilt.extend_from_slice(&append_ipma_entry(&child.payload, tmap_id, &tmap_props));
+            rebuilt.extend_from_slice(&append_ipma_entry(&child.payload, tmap_id, &tmap_props)?);
             patched = true;
         } else {
             let raw = win
@@ -1353,12 +1360,19 @@ fn patch_iprp(
     Ok(isobmff::pack_box("iprp", &rebuilt))
 }
 
-fn append_ipma_entry(payload: &[u8], item_id: u32, prop_indices: &[u32]) -> Vec<u8> {
+fn append_ipma_entry(
+    payload: &[u8],
+    item_id: u32,
+    prop_indices: &[u32],
+) -> Result<Vec<u8>, GraftError> {
+    if payload.len() < 8 {
+        return Err(GraftError("truncated ipma box header".into()));
+    }
     let version = payload[0];
     let flags = ((payload[1] as u32) << 16) | ((payload[2] as u32) << 8) | payload[3] as u32;
     let entry_count = exif::read_u32(payload, 4, true).unwrap_or(0);
     if version < 1 && item_id > 0xFFFF {
-        return isobmff::pack_box("ipma", payload);
+        return Ok(isobmff::pack_box("ipma", payload));
     }
     let id_width = if version < 1 { 2 } else { 4 };
     let idx_width = if flags & 1 != 0 { 2 } else { 1 };
@@ -1374,7 +1388,7 @@ fn append_ipma_entry(payload: &[u8], item_id: u32, prop_indices: &[u32]) -> Vec<
             body.push(idx as u8);
         }
     }
-    isobmff::pack_full_box("ipma", version, flags, &body)
+    Ok(isobmff::pack_full_box("ipma", version, flags, &body))
 }
 
 fn build_altr_box(tmap_id: u32, primary_id: u32, meta: &isobmff::MetaBox) -> Vec<u8> {
@@ -1649,14 +1663,35 @@ fn limit_denominator(mut num: i128, mut den: i128) -> (i128, i128) {
     }
 }
 
+fn clamp_rational(n: i128, d: i128, min_n: i128, max_n: i128) -> (i128, u32) {
+    let d = d.clamp(1, u32::MAX as i128);
+    if n >= min_n && n <= max_n {
+        return (n, d as u32);
+    }
+    let limit = if n < 0 { min_n.abs() } else { max_n };
+    let abs_n = n.unsigned_abs();
+    let ud = d as u128;
+    let ulimit = limit as u128;
+    if abs_n / ud >= ulimit {
+        return (if n < 0 { min_n } else { max_n }, 1);
+    }
+    // Scale denominator down proportionally so numerator fits while preserving n/d.
+    let new_d = (ud.saturating_mul(ulimit) / abs_n).max(1).min(ud);
+    let scaled_abs = (abs_n.saturating_mul(new_d) + ud / 2) / ud;
+    let signed = if n < 0 {
+        -(scaled_abs.min(ulimit) as i128)
+    } else {
+        scaled_abs.min(ulimit) as i128
+    };
+    (signed.clamp(min_n, max_n), new_d as u32)
+}
+
 fn to_signed_rational(value: f64) -> (i32, u32) {
     let v = if value.is_finite() { value } else { 0.0 };
     let (rn, rd) = float_to_rational(v);
     let (n, d) = limit_denominator(rn, rd);
-    (
-        n.clamp(i32::MIN as i128, i32::MAX as i128) as i32,
-        d.clamp(1, u32::MAX as i128) as u32,
-    )
+    let (cn, cd) = clamp_rational(n, d, i32::MIN as i128, i32::MAX as i128);
+    (cn as i32, cd)
 }
 
 fn to_unsigned_rational(value: f64) -> (u32, u32) {
@@ -1667,10 +1702,8 @@ fn to_unsigned_rational(value: f64) -> (u32, u32) {
     };
     let (rn, rd) = float_to_rational(v);
     let (n, d) = limit_denominator(rn, rd);
-    (
-        n.clamp(0, u32::MAX as i128) as u32,
-        d.clamp(1, u32::MAX as i128) as u32,
-    )
+    let (cn, cd) = clamp_rational(n, d, 0, u32::MAX as i128);
+    (cn as u32, cd)
 }
 
 fn parse_xmp_floats(raw: Option<&str>, default: f64) -> Vec<f64> {
@@ -1706,5 +1739,155 @@ fn broadcast(values: &[f64], count: usize) -> Vec<f64> {
         values[..count].to_vec()
     } else {
         vec![values[0]; count]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patch_iinf_iref_and_ipma_reject_truncated_payloads_and_upgrade_ids() {
+        assert!(patch_iinf(&[0, 0, 0], 5).is_err());
+        assert!(patch_iinf(&[0, 0, 0, 0, 0], 5).is_err());
+        assert!(patch_iinf(&[1, 0, 0, 0, 0, 0, 0], 5).is_err());
+        assert!(patch_iinf(&[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], 5).is_err());
+        assert!(patch_iref(&[0, 0, 0], 5, 1, 2).is_err());
+        assert!(append_ipma_entry(&[0, 0, 0, 0, 0, 0, 0], 5, &[1]).is_err());
+
+        // iinf v0 -> v1 upgrade when tmap_id > u16::MAX.
+        let iinf_v0 = [0u8, 0, 0, 0, 0, 0];
+        let patched_iinf = patch_iinf(&iinf_v0, 70_000).unwrap();
+        assert_eq!(patched_iinf[8], 1); // version byte inside packed box
+
+        // iref v0 with existing 2-byte cdsc -> v1 with 4-byte ids.
+        let mut iref_v0 = vec![0u8, 0, 0, 0];
+        let mut cdsc = Vec::new();
+        cdsc.extend_from_slice(&3u16.to_be_bytes());
+        cdsc.extend_from_slice(&1u16.to_be_bytes());
+        cdsc.extend_from_slice(&1u16.to_be_bytes());
+        iref_v0.extend_from_slice(&isobmff::pack_box("cdsc", &cdsc));
+        let patched_iref = patch_iref(&iref_v0, 70_000, 1, 2).unwrap();
+        assert_eq!(patched_iref[8], 1);
+        let refs = isobmff::parse_iref(&patched_iref[8..]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].ref_type, "cdsc");
+        assert_eq!(refs[1].from_id, 70_000);
+        assert_eq!(refs[1].to_ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn needs_64bit_iloc_triggers_upgrade_beyond_u32_max() {
+        let iloc = isobmff::IlocBox {
+            version: 1,
+            offset_size: 4,
+            length_size: 4,
+            base_offset_size: 4,
+            index_size: 0,
+            items: vec![isobmff::IlocItem {
+                item_id: 1,
+                construction_method: 0,
+                data_ref_index: 0,
+                base_offset: u32::MAX as u64 - 10,
+                extents: vec![isobmff::IlocExtent {
+                    index: 0,
+                    offset: 16,
+                    length: 100,
+                }],
+            }],
+        };
+        assert!(!needs_64bit_iloc(&iloc));
+        let shifted = shift_iloc_offsets(&iloc, &[(u32::MAX as u64, u32::MAX as u64 + 100, 64)]);
+        assert!(needs_64bit_iloc(&shifted));
+    }
+
+    #[test]
+    fn from_hdrgm_xmp_supports_multichannel_and_base_hdr_swap() {
+        let pkt = xmp::Xmp::new(
+            r#"<rdf:Description xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+                hdrgm:Version="1.0"
+                hdrgm:BaseRenditionIsHDR="True"
+                hdrgm:HDRCapacityMin="0.0"
+                hdrgm:HDRCapacityMax="3.0"
+                hdrgm:OffsetSDR="0.01"
+                hdrgm:OffsetHDR="0.02">
+                <hdrgm:GainMapMax><rdf:Seq><rdf:li>1.0</rdf:li><rdf:li>2.0</rdf:li><rdf:li>3.0</rdf:li></rdf:Seq></hdrgm:GainMapMax>
+            </rdf:Description>"#,
+        );
+        let meta = IsoGainMapMetadata::from_hdrgm_xmp(&[pkt]).unwrap();
+        assert!(meta.is_multichannel());
+        assert_eq!(meta.base_hdr_headroom, 3.0);
+        assert_eq!(meta.alternate_hdr_headroom, 0.0);
+        assert_eq!(meta.channels[0].base_offset, 0.02);
+        assert_eq!(meta.channels[0].alternate_offset, 0.01);
+        assert_eq!(meta.channels[2].gain_map_max, 3.0);
+
+        let enc = meta.encode_tmap_payload().unwrap();
+        let dec = IsoGainMapMetadata::decode_tmap_payload(&enc).unwrap();
+        assert!(dec.is_multichannel());
+        assert!((dec.channels[1].gain_map_max - 2.0).abs() < 1e-6);
+        assert!(IsoGainMapMetadata::decode_tmap_payload(&[1u8; 25]).is_err());
+        let mut zero_den = enc.clone();
+        zero_den[10..14].copy_from_slice(&0u32.to_be_bytes());
+        assert!(IsoGainMapMetadata::decode_tmap_payload(&zero_den).is_err());
+    }
+
+    #[test]
+    fn rationals_preserve_ratio_when_clamping_large_values() {
+        let (n, d) = to_signed_rational(2_000_000_000.5);
+        assert!((n as f64 / d as f64 - 2_000_000_000.5).abs() <= 1.0);
+        assert_eq!(d, 1);
+
+        let (n2, d2) = to_signed_rational(1_000_000_000.75);
+        assert_eq!(d2, 2);
+        assert!((n2 as f64 / d2 as f64 - 1_000_000_000.75).abs() <= 0.5);
+
+        let (nn, nd) = to_signed_rational(-2_000_000_000.5);
+        assert!((nn as f64 / nd as f64 - (-2_000_000_000.5)).abs() <= 1.0);
+
+        assert_eq!(to_signed_rational(3_000_000_000.5), (i32::MAX, 1));
+        assert_eq!(to_signed_rational(-3_000_000_000.5), (i32::MIN, 1));
+        assert_eq!(to_signed_rational(f64::NAN), (0, 1));
+        assert_eq!(to_unsigned_rational(-5.0), (0, 1));
+
+        let (un, ud) = to_unsigned_rational(3_000_000_000.5);
+        assert!((un as f64 / ud as f64 - 3_000_000_000.5).abs() <= 1.0);
+        assert_eq!(to_unsigned_rational(5_000_000_000.0), (u32::MAX, 1));
+        assert_eq!(to_unsigned_rational(1.0 / 64.0), (1, 64));
+    }
+
+    #[test]
+    fn patch_xmp_length_handles_both_attr_orders_and_trailing_nul() {
+        let mut p1 = jpeg::XMP_ID.to_vec();
+        p1.extend_from_slice(br#"<rdf:li Item:Semantic="GainMap" Item:Length="100"/>"#);
+        p1.push(0);
+        let seg1 = patch_xmp_gainmap_length(&p1, 2048).unwrap();
+        assert!(seg1.ends_with(&[0]));
+        assert!(String::from_utf8_lossy(&seg1).contains(r#"Item:Length="2048""#));
+
+        let mut p2 = jpeg::XMP_ID.to_vec();
+        p2.extend_from_slice(br#"<rdf:li Item:Length="55" Item:Semantic="GainMap"/>"#);
+        let seg2 = patch_xmp_gainmap_length(&p2, 999).unwrap();
+        assert!(String::from_utf8_lossy(&seg2).contains(r#"Item:Length="999""#));
+        assert!(patch_xmp_gainmap_length(b"not-xmp", 10).is_err());
+    }
+
+    #[test]
+    fn rebuild_ftyp_with_tmap_is_idempotent() {
+        let ftyp = isobmff::IsoBox {
+            box_type: "ftyp".into(),
+            offset: 0,
+            size: 20,
+            header_size: 8,
+            payload: b"heic\x00\x00\x00\x00mif1".to_vec(),
+            truncated: false,
+        };
+        let once = rebuild_ftyp_with_tmap(&ftyp);
+        assert!(once.ends_with(b"tmap"));
+        let already = isobmff::IsoBox {
+            payload: once[8..].to_vec(),
+            ..ftyp
+        };
+        assert_eq!(rebuild_ftyp_with_tmap(&already), once);
     }
 }

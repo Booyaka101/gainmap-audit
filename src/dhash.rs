@@ -437,7 +437,11 @@ fn split_entropy_segments(data: &[u8], start: usize) -> Vec<Vec<u8>> {
     while pos + 1 < data.len() {
         if data[pos] == 0xFF {
             let code = data[pos + 1];
-            if code == 0x00 || code == 0xFF {
+            if code == 0xFF {
+                pos += 1;
+                continue;
+            }
+            if code == 0x00 {
                 pos += 2;
                 continue;
             }
@@ -652,4 +656,113 @@ fn hash_9x8(grid: &[Vec<f64>]) -> u64 {
         }
     }
     bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_entropy_handles_fill_bytes_stuffing_and_restarts() {
+        let data = [
+            0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xFF, 0xD0, 0xCC, 0xFF, 0xFF, 0xD9,
+        ];
+        let segs = split_entropy_segments(&data, 0);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], vec![0xAA, 0xFF, 0xBB, 0xFF]);
+        assert_eq!(segs[1], vec![0xCC, 0xFF]);
+    }
+
+    #[test]
+    fn apply_orientation_covers_all_eight_exif_values() {
+        let base = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]];
+        assert_eq!(apply_orientation(base.clone(), 1), base);
+        assert_eq!(
+            apply_orientation(base.clone(), 2),
+            vec![vec![3.0, 2.0, 1.0], vec![6.0, 5.0, 4.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 3),
+            vec![vec![6.0, 5.0, 4.0], vec![3.0, 2.0, 1.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 4),
+            vec![vec![4.0, 5.0, 6.0], vec![1.0, 2.0, 3.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 5),
+            vec![vec![1.0, 4.0], vec![2.0, 5.0], vec![3.0, 6.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 6),
+            vec![vec![4.0, 1.0], vec![5.0, 2.0], vec![6.0, 3.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 7),
+            vec![vec![6.0, 3.0], vec![5.0, 2.0], vec![4.0, 1.0]]
+        );
+        assert_eq!(
+            apply_orientation(base.clone(), 8),
+            vec![vec![3.0, 6.0], vec![2.0, 5.0], vec![1.0, 4.0]]
+        );
+    }
+
+    #[test]
+    fn isobmff_transform_maps_rotation_and_mirror() {
+        assert_eq!(isobmff_transform_to_exif(0, None), 1);
+        assert_eq!(isobmff_transform_to_exif(90, None), 8);
+        assert_eq!(isobmff_transform_to_exif(180, None), 3);
+        assert_eq!(isobmff_transform_to_exif(270, None), 6);
+        assert_eq!(isobmff_transform_to_exif(0, Some(1)), 2);
+        assert_eq!(isobmff_transform_to_exif(90, Some(1)), 5);
+        assert_eq!(isobmff_transform_to_exif(180, Some(1)), 4);
+        assert_eq!(isobmff_transform_to_exif(270, Some(1)), 7);
+        assert_eq!(isobmff_transform_to_exif(0, Some(0)), 4);
+        assert_eq!(isobmff_transform_to_exif(90, Some(0)), 7);
+        assert_eq!(isobmff_transform_to_exif(180, Some(0)), 2);
+        assert_eq!(isobmff_transform_to_exif(270, Some(0)), 5);
+    }
+
+    #[test]
+    fn decode_jpeg_dc_grid_decodes_minimal_baseline_and_rejects_progressive() {
+        // Minimal 8x8 grayscale baseline JPEG with DC=0, AC=EOB (0x00).
+        let mut jpg = vec![0xFF, 0xD8];
+        // DQT table 0, 8-bit, all 1s.
+        jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        jpg.extend_from_slice(&[16u8; 64]);
+        // DHT DC 0: 1 symbol of len 1 -> 0x00.
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x00, 1]);
+        jpg.extend_from_slice(&[0u8; 15]);
+        jpg.push(0x00);
+        // DHT AC 0: 1 symbol of len 1 -> 0x00 (EOB).
+        jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 20, 0x10, 1]);
+        jpg.extend_from_slice(&[0u8; 15]);
+        jpg.push(0x00);
+        // SOF0 8x8 1 component.
+        jpg.extend_from_slice(&[0xFF, 0xC0, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // SOS 1 component.
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
+        // Entropy: two 0-bits (DC cat=0, AC EOB) + padding + EOI.
+        jpg.extend_from_slice(&[0x3F, 0xFF, 0xFF, 0xD9]);
+        let grid = decode_jpeg_dc_grid(&jpg).unwrap();
+        assert_eq!(grid.len(), 1);
+        assert_eq!(grid[0], vec![0.0]);
+
+        // Progressive SOF2 must be rejected.
+        let mut prog = jpg.clone();
+        let sof_pos = prog.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        prog[sof_pos + 1] = 0xC2;
+        assert!(decode_jpeg_dc_grid(&prog).is_none());
+    }
+
+    #[test]
+    fn hash_9x8_encodes_left_greater_than_right() {
+        let mut grid = vec![vec![0.0; 9]; 8];
+        grid[0][0] = 5.0;
+        grid[0][1] = 1.0;
+        // 5.0 > 1.0 (bit 63) and 1.0 > 0.0 (bit 62).
+        let expected = (1u64 << 63) | (1u64 << 62);
+        assert_eq!(hash_9x8(&grid), expected);
+        assert_eq!(hamming_distance(hash_9x8(&grid), 0), 2);
+    }
 }

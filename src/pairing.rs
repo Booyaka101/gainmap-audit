@@ -129,8 +129,8 @@ fn relpath_key(path: &Path, root: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let mut s = path_posix(rel);
     if let Some(ext) = rel.extension() {
-        let suffix_len = ext.len() + 1;
-        if s.len() >= suffix_len {
+        let suffix_len = ext.to_string_lossy().len() + 1;
+        if s.len() >= suffix_len && s.is_char_boundary(s.len() - suffix_len) {
             s.truncate(s.len() - suffix_len);
         }
     }
@@ -514,4 +514,140 @@ pub fn verdict(source: &FileReport, export: &FileReport) -> &'static str {
         return ADDED;
     }
     SDR_BOTH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_report(path: &str, state: &str) -> FileReport {
+        FileReport {
+            path: PathBuf::from(path),
+            state: state.into(),
+            container: "jpeg".into(),
+            size: 100,
+            evidence: Vec::new(),
+            gain_map: None,
+            error: None,
+            rules_fired: Vec::new(),
+            ultrahdr: None,
+            orientation_mismatch: None,
+        }
+    }
+
+    #[test]
+    fn stem_and_relpath_keys_normalize_case_and_extension() {
+        assert_eq!(stem_key(Path::new("/a/IMG_001.JPG")), "img_001");
+        assert_eq!(
+            relpath_key(Path::new("root/Sub/Photo.HEIC"), Path::new("root")),
+            "sub/photo"
+        );
+        assert_eq!(
+            relpath_key(Path::new("root/café.jpeg"), Path::new("root")),
+            "café"
+        );
+        assert_eq!(
+            relpath_key(Path::new("root/noext"), Path::new("root")),
+            "noext"
+        );
+    }
+
+    #[test]
+    fn build_pairs_stem_and_relpath_distinguish_subdirectories() {
+        let src_root = Path::new("src");
+        let exp_root = Path::new("exp");
+        let sources = vec![
+            PathBuf::from("src/a/same.jpg"),
+            PathBuf::from("src/b/same.jpg"),
+        ];
+        let exports = vec![
+            PathBuf::from("exp/a/same.jpg"),
+            PathBuf::from("exp/b/same.jpg"),
+        ];
+
+        let stem_pairs = build_pairs(&sources, &exports, src_root, exp_root, "stem", 10);
+        assert_eq!(stem_pairs.len(), 1);
+        assert!(stem_pairs[0].ambiguous());
+
+        let rel_pairs = build_pairs(&sources, &exports, src_root, exp_root, "relpath", 10);
+        assert_eq!(rel_pairs.len(), 2);
+        assert!(rel_pairs.iter().all(|p| !p.ambiguous()));
+        assert_eq!(rel_pairs[0].stem, "a/same");
+        assert_eq!(rel_pairs[1].stem, "b/same");
+    }
+
+    #[test]
+    fn verdict_matrix_covers_all_transitions() {
+        let hdr = fake_report("s.heic", detect::APPLE_AUX);
+        let iso = fake_report("e.jpg", detect::ISO_JPEG);
+        let none = fake_report("n.jpg", detect::NONE);
+        let orphan = fake_report("o.jpg", detect::ORPHANED);
+        let err = fake_report("x.jpg", detect::ERROR);
+
+        assert_eq!(verdict(&hdr, &iso), OK);
+        assert_eq!(verdict(&hdr, &none), STRIPPED);
+        assert_eq!(verdict(&hdr, &orphan), ORPHANED);
+        assert_eq!(verdict(&none, &orphan), DEGRADED);
+        assert_eq!(verdict(&none, &iso), ADDED);
+        assert_eq!(verdict(&none, &none), SDR_BOTH);
+        assert_eq!(verdict(&err, &iso), ERROR);
+        assert_eq!(verdict(&hdr, &err), ERROR);
+    }
+
+    #[test]
+    fn pair_flags_and_auto_fallback_exif_and_dhash_tie_break() {
+        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let exp_dir = tmp.path().join("exp");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&exp_dir).unwrap();
+
+        let s1 = src_dir.join("orig.jpg");
+        let e1 = exp_dir.join("dup_a.jpg");
+        let e2 = exp_dir.join("dup_b.jpg");
+        std::fs::copy(corpus.join("sample_srgb.jpg"), &s1).unwrap();
+        std::fs::copy(corpus.join("sample_srgb.jpg"), &e1).unwrap();
+        std::fs::copy(corpus.join("sample_srgb.jpg"), &e2).unwrap();
+
+        // Identical files at distance 0 tie -> ambiguous pair.
+        let pairs = build_pairs(
+            std::slice::from_ref(&s1),
+            &[e1.clone(), e2.clone()],
+            &src_dir,
+            &exp_dir,
+            "dhash",
+            10,
+        );
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].ambiguous());
+        assert_eq!(pairs[0].dhash_distance, Some(0));
+
+        // Auto mode with non-matching stems falls through to dhash tie-break cleanly.
+        let auto_pairs = build_pairs(&[s1], &[e1, e2], &src_dir, &exp_dir, "auto", 10);
+        assert_eq!(auto_pairs.len(), 1);
+        assert!(auto_pairs[0].ambiguous());
+        assert_eq!(auto_pairs[0].match_method, "dhash");
+    }
+
+    #[test]
+    fn auto_mode_pairs_by_exif_timestamp_before_dhash() {
+        let corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let exp_dir = tmp.path().join("exp");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&exp_dir).unwrap();
+
+        let s1 = src_dir.join("shot_alpha.jpg");
+        let e1 = exp_dir.join("renamed_beta.jpg");
+        std::fs::copy(corpus.join("paris_exif_xmp_gainmap_bigendian.jpg"), &s1).unwrap();
+        std::fs::copy(corpus.join("paris_exif_xmp_gainmap_bigendian.jpg"), &e1).unwrap();
+
+        assert!(read_exif_timestamp(&s1).is_some());
+        let pairs = build_pairs(&[s1], &[e1], &src_dir, &exp_dir, "auto", 10);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].match_method, "exif-time");
+        assert!(!pairs[0].ambiguous());
+    }
 }

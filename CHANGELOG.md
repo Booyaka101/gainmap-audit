@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-26
 
 ### Changed
 - Replaced the Python package (`src/gainmap_audit/`) and `pyproject.toml` with a
@@ -16,8 +16,9 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - Updated `ci.yml` to run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   and `cargo test --locked` on Ubuntu, macOS, and Windows.
 - Updated `lab/audit.py` to invoke the compiled `gmaudit` binary.
-- Replaced Python unit test files with `tests/cli_integration.rs` while keeping
-  the committed binary corpus in `tests/corpus/`.
+- Replaced Python unit test files with unit tests across `src/*.rs` and
+  `tests/cli_integration.rs` while keeping the committed binary corpus in
+  `tests/corpus/`.
 
 ### Fixed
 - Fixed empty directory scan summary formatting (`0 files` instead of `0 filess`).
