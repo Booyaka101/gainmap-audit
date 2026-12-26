@@ -24,7 +24,21 @@ from pathlib import Path
 
 LAB = Path(__file__).parent
 REPORTS = LAB / "reports"
-SRC = LAB.parent / "src"
+ROOT = LAB.parent
+
+
+def _resolve_gmaudit() -> str:
+    env_bin = os.environ.get("GMAUDIT_BIN")
+    if env_bin:
+        return env_bin
+    exe = "gmaudit.exe" if os.name == "nt" else "gmaudit"
+    local = ROOT / "target" / "release" / exe
+    if local.is_file():
+        return str(local)
+    found = shutil.which("gmaudit")
+    if found:
+        return found
+    raise FileNotFoundError("gmaudit binary not found; build with `cargo build --release`")
 
 TOOL = os.environ.get("GMAUDIT_ULTRAHDR") or shutil.which("ultrahdr_app")
 
@@ -42,12 +56,10 @@ GAIN_MAP_STATES = {"ultrahdr", "iso-jpeg", "iso-heif", "apple-aux"}
 
 
 def gmaudit(*args: str) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ, PYTHONPATH=str(SRC))
     return subprocess.run(
-        [sys.executable, "-m", "gainmap_audit.cli", *args],
+        [_resolve_gmaudit(), *args],
         capture_output=True,
         text=True,
-        env=env,
         timeout=900,
     )
 

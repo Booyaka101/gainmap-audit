@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-26
+
+### Changed
+- Replaced the Python package (`src/gainmap_audit/`) and `pyproject.toml` with a
+  pure Rust crate (`edition = "2021"`, MSRV `1.82`, MIT) building the standalone
+  `gmaudit` native binary (`2,967,040 B` stripped LTO on Windows). PyPI stays
+  frozen at `0.2.0`.
+- Added cross-platform `release.yml` building and smoke-testing `gmaudit.exe`,
+  `gmaudit-linux-x86_64`, and `gmaudit-macos-aarch64` with `SHA256SUMS.txt`.
+- Updated `ci.yml` to run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  and `cargo test --locked` on Ubuntu, macOS, and Windows.
+- Updated `lab/audit.py` to invoke the compiled `gmaudit` binary.
+- Replaced Python unit test files with unit tests across `src/*.rs` and
+  `tests/cli_integration.rs` while keeping the committed binary corpus in
+  `tests/corpus/`.
+
+### Fixed
+- Fixed empty directory scan summary formatting (`0 files` instead of `0 filess`).
+
+### Verified
+- All three `gmaudit graft` binary outputs (`apple_iso.jpg`, `apple_iso.heic`,
+  `paris_iso.jpg`) match the Python `0.2.0` baseline byte for byte.
+- JSON, table, and CSV outputs match the Python `0.2.0` baseline across `scan`,
+  `check`, `diff` (`stem`, `relpath`, `dhash`, `auto`), and `graft` (only
+  Windows separator echo, OS error text, clap usage preamble, and version string
+  differ).
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

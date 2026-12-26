@@ -2,19 +2,19 @@
   "title": "gainmap-audit",
   "repo_slug": "gainmap-audit",
   "category": "HDR MEDIA AUDIT",
-  "meta_right": "v0.2.0 · PYTHON 3.10+ · MIT",
-  "tagline": "Find photos whose HDR gain map was lost in an edit round trip. Audit, diff, and graft losslessly.",
+  "meta_right": "v1.0.0 · RUST 1.82+ · MIT",
+  "tagline": "Find photos whose HDR gain map was lost in an edit round trip. Native Rust CLI: audit, diff, and graft losslessly.",
   "schematic": "media",
   "status": "ok",
   "metrics": [
-    ["DEPENDENCIES", "0 (stdlib only)"],
+    ["RUNTIME DEPS", "0 (native binary)"],
     ["FORMATS", "JPEG / HEIC / AVIF"],
     ["GAIN MAP RULES", "4 flavours + orphan"],
-    ["PYTHON MATRIX", "3.10 to 3.13 / 3 OS"]
+    ["CI MATRIX", "3 OS (Rust stable)"]
   ],
   "buttons": [
-    {"label": "INSTALL VIA PYPI", "primary": true},
-    {"label": "RELEASE v0.2.0"},
+    {"label": "DOWNLOAD BINARY", "primary": true},
+    {"label": "RELEASE v1.0.0"},
     {"label": "VIEW SOURCE"}
   ],
   "pipeline": [
@@ -41,7 +41,7 @@
     }
   ],
   "telemetry_chart": {
-    "subtitle": "PYTEST / LAB / CI MATRIX",
+    "subtitle": "CORPUS / PARITY / CI MATRIX",
     "rows": [
       {
         "label": "Real-file lab audit",
@@ -50,15 +50,15 @@
         "tone": "forest"
       },
       {
-        "label": "Unit & corpus tests",
-        "pct": 0.99,
-        "value": "170 pass, 1 skipped",
+        "label": "Rust parity suite",
+        "pct": 1.0,
+        "value": "9/9 pass + 3/3 graft exact",
         "tone": "forest"
       },
       {
         "label": "CI matrix coverage",
         "pct": 1.0,
-        "value": "12 jobs (3 OS x 4 Py)",
+        "value": "3 OS (Linux/macOS/Win)",
         "tone": "neutral"
       },
       {
