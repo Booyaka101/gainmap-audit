@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bin: target/release/gmaudit.exe
+            asset: gmaudit.exe
+          - os: ubuntu-latest
+            bin: target/release/gmaudit
+            asset: gmaudit-linux-x86_64
+          - os: macos-latest
+            bin: target/release/gmaudit
+            asset: gmaudit-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check tag matches Cargo.toml version
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            version="$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)"
+            if [ "$tag" != "$version" ]; then
+              echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+          fi
+      - run: cargo build --release --locked
+      - name: Smoke test binary on committed corpus
+        shell: bash
+        run: |
+          set -e
+          mkdir -p dist-bin
+          cp "${{ matrix.bin }}" "dist-bin/${{ matrix.asset }}"
+          chmod +x "dist-bin/${{ matrix.asset }}" || true
+          "./dist-bin/${{ matrix.asset }}" --version
+          "./dist-bin/${{ matrix.asset }}" scan tests/corpus --json > scan.json
+          test -s scan.json
+          "./dist-bin/${{ matrix.asset }}" graft tests/corpus/apple_hdr_sample.heic -o grafted.heic --overwrite --json > graft.json
+          test -s graft.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist-bin/${{ matrix.asset }}
+
+  publish:
+    name: Attach binaries to the GitHub release
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -e
+          cd release
+          sha256sum gmaudit.exe gmaudit-linux-x86_64 gmaudit-macos-aarch64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true

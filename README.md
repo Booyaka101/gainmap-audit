@@ -7,17 +7,17 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/gainmap-audit/"><picture>
+  <a href="https://github.com/Booyaka101/gainmap-audit/releases/latest"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" />
-    <img alt="Install via PyPI" src=".github/assets/btn-1-dark.svg" height="34" />
+    <img alt="Download binary" src=".github/assets/btn-1-dark.svg" height="34" />
   </picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/gainmap-audit/releases/tag/v0.2.0"><picture>
+  <a href="https://github.com/Booyaka101/gainmap-audit/releases/tag/v1.0.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
-    <img alt="Release v0.2.0" src=".github/assets/btn-2-dark.svg" height="34" />
+    <img alt="Release v1.0.0" src=".github/assets/btn-2-dark.svg" height="34" />
   </picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/gainmap-audit/tree/main/src/gainmap_audit"><picture>
+  <a href="https://github.com/Booyaka101/gainmap-audit/tree/main/src"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
     <img alt="View Source" src=".github/assets/btn-3-dark.svg" height="34" />
@@ -26,8 +26,8 @@
 
 <p align="center">
   <a href="https://github.com/Booyaka101/gainmap-audit/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/gainmap-audit/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=181816&amp;color=1f6f4a" /></a>
-  <a href="https://pypi.org/project/gainmap-audit/"><img alt="PyPI" src="https://img.shields.io/pypi/v/gainmap-audit?style=flat-square&amp;label=PyPI&amp;labelColor=181816&amp;color=c24d2c" /></a>
-  <a href="https://pypi.org/project/gainmap-audit/"><img alt="Python" src="https://img.shields.io/pypi/pyversions/gainmap-audit?style=flat-square&amp;label=Python&amp;labelColor=181816&amp;color=5c5a54" /></a>
+  <a href="https://github.com/Booyaka101/gainmap-audit/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/gainmap-audit?style=flat-square&amp;label=Release&amp;labelColor=181816&amp;color=c24d2c" /></a>
+  <a href="https://github.com/Booyaka101/gainmap-audit"><img alt="Rust 1.82+" src="https://img.shields.io/badge/Rust-1.82%2B-5c5a54?style=flat-square&amp;labelColor=181816" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Booyaka101/gainmap-audit?style=flat-square&amp;label=License&amp;labelColor=181816&amp;color=5c5a54" /></a>
   <a href="https://github.com/sponsors/Booyaka101"><img alt="Sponsors" src="https://img.shields.io/github/sponsors/Booyaka101?style=flat-square&amp;label=Sponsors&amp;labelColor=181816&amp;color=c24d2c" /></a>
 </p>
@@ -58,11 +58,13 @@ An HDR gain map is the extra metadata that lets a JPEG or HEIC render bright hig
 
 ## Quick Start
 
+Download a native binary (`gmaudit.exe`, `gmaudit-linux-x86_64`, or `gmaudit-macos-aarch64`) from [GitHub Releases](https://github.com/Booyaka101/gainmap-audit/releases), or build from source with Rust 1.82+:
+
 ```sh
-pip install gainmap-audit
+cargo build --release --locked
 ```
 
-Requires Python 3.10+. No dependencies beyond the standard library.
+No runtime dependencies required. Legacy Python `0.2.0` stays frozen on [PyPI](https://pypi.org/project/gainmap-audit/) (`pip install gainmap-audit==0.2.0`), while `1.0.0+` ships as native Rust binaries.
 
 ### Detect stripped gain maps across a round trip
 
@@ -165,7 +167,7 @@ Lossy round trips drop or break gain maps silently; `diff` flags the break and `
   </picture>
 </p>
 
-CI runs `ruff check .` and `pytest` across Ubuntu, macOS, and Windows on Python 3.10 through 3.13 (12 matrix jobs). The local real-file lab in [`lab/`](lab/README.md) audits 102 camera, encoder, and editor round-trip files and cross-checks verdicts against `ultrahdr_app`.
+CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked` across Ubuntu, macOS, and Windows. The local real-file lab in [`lab/`](lab/README.md) audits 102 camera, encoder, and editor round-trip files and cross-checks verdicts against `ultrahdr_app`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
@@ -272,12 +274,12 @@ ISO-JPEG   tests\corpus\small_uhdr.jpg                            39385   iso-jp
 <summary><strong>Testing and lab environment</strong></summary>
 
 ```sh
-pip install -e ".[dev]"
-pytest
-ruff check .
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
 ```
 
-The test suite builds its own JPEG and ISOBMFF byte streams for unit tests (`tests/builders.py`, `tests/builders_isobmff.py`), classifies a committed corpus of real sample files (`tests/corpus/`, sourced and licensed per [`tests/corpus/SOURCES.md`](tests/corpus/SOURCES.md)), and strips XMP from a real Ultra HDR JPEG inside `tests/test_roundtrip.py` to prove the `orphaned` detection actually fires on real bytes, not just synthetic ones. The corpus includes controls as well as samples: real alpha and depth auxiliary images, which are the thing most easily mistaken for a gain map, and a real XMP packet terminated by a NUL byte. `tests/test_download_integration.py` pulls two more pinned real files over the network and skips cleanly if it can't reach them.
+The integration suite in `tests/cli_integration.rs` classifies the committed corpus of real sample files (`tests/corpus/`, sourced and licensed per [`tests/corpus/SOURCES.md`](tests/corpus/SOURCES.md)), checks real alpha and depth auxiliary items against false positives, verifies `orphaned` detection on stripped Ultra HDR bytes, round-trips `graft` on JPEG/HEIC/Ultra HDR with hardlink refusal and invariance verification, and validates the `--verify-with-ultrahdr` stub contract.
 
 `lab/` is a larger environment that CI does not run: it fetches around fifty real files from libavif, Awesome-Gain-Maps and libultrahdr, pushes them through Pillow, OpenCV and ffmpeg, encodes fresh ones with `ultrahdr_app`, then audits the lot and cross-checks every verdict against libultrahdr's own decoder. See [`lab/README.md`](lab/README.md). It needs network access and third-party encoders, which is why it is kept out of `tests/`.
 
