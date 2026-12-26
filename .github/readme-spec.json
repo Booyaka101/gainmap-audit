@@ -2,7 +2,7 @@
   "title": "gainmap-audit",
   "repo_slug": "gainmap-audit",
   "category": "HDR MEDIA AUDIT",
-  "meta_right": "v1.0.0 · RUST 1.82+ · MIT",
+  "meta_right": "v1.0.0 · RUST 1.85+ · MIT",
   "tagline": "Find photos whose HDR gain map was lost in an edit round trip. Native Rust CLI: audit, diff, and graft losslessly.",
   "schematic": "media",
   "status": "ok",

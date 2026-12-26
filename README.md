@@ -27,7 +27,7 @@
 <p align="center">
   <a href="https://github.com/Booyaka101/gainmap-audit/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/gainmap-audit/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=181816&amp;color=1f6f4a" /></a>
   <a href="https://github.com/Booyaka101/gainmap-audit/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Booyaka101/gainmap-audit?style=flat-square&amp;label=Release&amp;labelColor=181816&amp;color=c24d2c" /></a>
-  <a href="https://github.com/Booyaka101/gainmap-audit"><img alt="Rust 1.82+" src="https://img.shields.io/badge/Rust-1.82%2B-5c5a54?style=flat-square&amp;labelColor=181816" /></a>
+  <a href="https://github.com/Booyaka101/gainmap-audit"><img alt="Rust 1.85+" src="https://img.shields.io/badge/Rust-1.85%2B-5c5a54?style=flat-square&amp;labelColor=181816" /></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/Booyaka101/gainmap-audit?style=flat-square&amp;label=License&amp;labelColor=181816&amp;color=5c5a54" /></a>
   <a href="https://github.com/sponsors/Booyaka101"><img alt="Sponsors" src="https://img.shields.io/github/sponsors/Booyaka101?style=flat-square&amp;label=Sponsors&amp;labelColor=181816&amp;color=c24d2c" /></a>
 </p>
@@ -58,7 +58,7 @@ An HDR gain map is the extra metadata that lets a JPEG or HEIC render bright hig
 
 ## Quick Start
 
-Download a native binary (`gmaudit.exe`, `gmaudit-linux-x86_64`, or `gmaudit-macos-aarch64`) from [GitHub Releases](https://github.com/Booyaka101/gainmap-audit/releases), or build from source with Rust 1.82+:
+Download a native binary (`gmaudit.exe`, `gmaudit-linux-x86_64`, or `gmaudit-macos-aarch64`) from [GitHub Releases](https://github.com/Booyaka101/gainmap-audit/releases), or build from source with Rust 1.85+:
 
 ```sh
 cargo build --release --locked
