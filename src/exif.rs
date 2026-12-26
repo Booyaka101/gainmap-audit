@@ -272,11 +272,11 @@ fn read_srational(buf: &[u8], entry: Option<IfdEntry>, be: bool) -> Option<f64> 
         } else {
             i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]])
         };
-        (den != 0).then(|| num as f64 / den as f64)
+        (den != 0).then_some(num as f64 / den as f64)
     } else {
         let num = read_u32(slice, 0, be)?;
         let den = read_u32(slice, 4, be)?;
-        (den != 0).then(|| num as f64 / den as f64)
+        (den != 0).then_some(num as f64 / den as f64)
     }
 }
 
