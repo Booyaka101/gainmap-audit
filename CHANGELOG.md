@@ -4,6 +4,23 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-27
+
+### Fixed
+- Bounded `dhash::decode_jpeg_dc_grid` allocation by rejecting out-of-spec SOF
+  sampling factors (`h > 4` or `v > 4`, ITU-T T.81) and checking `grid_w * grid_h`
+  with checked multiplication.
+- Enforced an aggregate `MAX_EXTENDED_XMP` (16 MiB) allocation budget and
+  `MAX_EXTENDED_XMP_GUIDS = 8` cap across distinct GUIDs in
+  `jpeg::reassemble_extended`.
+- Rejected truncated `ftyp` boxes shorter than 8 bytes in
+  `graft::rebuild_ftyp_with_tmap`, checked `entry_count` (`u32`) and property
+  count (`u8`) overflows in `graft::append_ipma_entry`, used `saturating_add` in
+  `graft::shift_iloc_offsets`, and GCD-reduced the `shift > 62` fallback in
+  `graft::float_to_rational`.
+- Guarded `offset + size` in `isobmff::looks_like_box` and `pos + size` in
+  `iter_boxes`, `parse_iinf`, and `parse_iref` with checked arithmetic.
+
 ## [1.0.1] - 2026-12-26
 
 ### Changed

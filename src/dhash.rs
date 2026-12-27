@@ -221,8 +221,11 @@ pub fn decode_jpeg_dc_grid(data: &[u8]) -> Option<Vec<Vec<f64>>> {
         return None;
     }
 
-    let grid_w = mcu_cols * luma_h;
-    let grid_h = mcu_rows * luma_v;
+    let grid_w = mcu_cols.checked_mul(luma_h)?;
+    let grid_h = mcu_rows.checked_mul(luma_v)?;
+    if grid_w.checked_mul(grid_h).is_none_or(|n| n > MAX_MCUS * 16) {
+        return None;
+    }
     let mut grid = vec![vec![0.0f64; grid_w]; grid_h];
 
     let mut plan = Vec::with_capacity(scan_comps.len());
@@ -405,7 +408,7 @@ fn parse_sof(payload: &[u8]) -> Option<SofFrame> {
         let tq = payload[8 + i * 3];
         let h = (hv >> 4) as usize;
         let v = (hv & 0x0F) as usize;
-        if h == 0 || v == 0 {
+        if h == 0 || v == 0 || h > 4 || v > 4 {
             return None;
         }
         comps.push((cid, h, v, tq));
@@ -753,6 +756,11 @@ mod tests {
         let sof_pos = prog.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         prog[sof_pos + 1] = 0xC2;
         assert!(decode_jpeg_dc_grid(&prog).is_none());
+
+        // Out-of-spec sampling factors (> 4) must be rejected to bound DC grid allocation.
+        let mut bad_hv = jpg.clone();
+        bad_hv[sof_pos + 11] = 0xFF;
+        assert!(decode_jpeg_dc_grid(&bad_hv).is_none());
     }
 
     #[test]
