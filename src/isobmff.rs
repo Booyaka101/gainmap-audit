@@ -193,7 +193,10 @@ pub fn iter_boxes(win: &mut FileWindow, start: u64, end: u64) -> Result<Vec<IsoB
             payload,
             truncated,
         });
-        pos += size;
+        let Some(next) = pos.checked_add(size) else {
+            break;
+        };
+        pos = next;
     }
     Ok(boxes)
 }
@@ -245,7 +248,9 @@ fn looks_like_box(win: &mut FileWindow, offset: u64, end: u64) -> Result<bool, F
     if size == 0 || size == 1 {
         return Ok(true);
     }
-    Ok(size >= 8 && offset + size <= end && !fourcc(&header[4..8]).is_empty())
+    Ok(size >= 8
+        && offset.checked_add(size).is_some_and(|e| e <= end)
+        && !fourcc(&header[4..8]).is_empty())
 }
 
 pub fn read_meta(win: &mut FileWindow) -> Result<Option<MetaBox>, FileError> {
@@ -453,7 +458,10 @@ fn parse_iinf(payload: &[u8]) -> Vec<ItemInfo> {
         if let Some(entry) = parse_infe(&payload[pos..end]) {
             entries.push(entry);
         }
-        pos += size;
+        let Some(next) = pos.checked_add(size) else {
+            break;
+        };
+        pos = next;
     }
     entries
 }
@@ -513,7 +521,10 @@ pub fn parse_iref(payload: &[u8]) -> Vec<ItemReference> {
             from_id,
             to_ids,
         });
-        pos += size;
+        let Some(next) = pos.checked_add(size) else {
+            break;
+        };
+        pos = next;
     }
     refs
 }

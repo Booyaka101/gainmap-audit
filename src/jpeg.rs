@@ -19,6 +19,7 @@ pub const MPF_ID: &[u8] = b"MPF\x00";
 const MP_TYPE_MASK: u32 = 0x00FF_FFFF;
 const MAX_SCAN_IMAGES: usize = 8;
 const MAX_EXTENDED_XMP: usize = 1 << 24;
+const MAX_EXTENDED_XMP_GUIDS: usize = 8;
 
 pub fn is_standalone(marker: u8) -> bool {
     marker == 0x01 || marker == SOI || marker == EOI || (0xD0..=0xD7).contains(&marker)
@@ -339,6 +340,7 @@ pub fn collect_xmp(image: &JpegImage) -> Vec<XmpPacket> {
 
 fn reassemble_extended(image: &JpegImage) -> Vec<XmpPacket> {
     let mut items: Vec<([u8; 32], u64, Vec<u8>)> = Vec::new();
+    let mut total_allocated = 0usize;
     for seg in image.app_segments(APP1, XMP_EXT_ID) {
         let rest = &seg.payload[XMP_EXT_ID.len()..];
         if rest.len() < 40 {
@@ -355,6 +357,16 @@ fn reassemble_extended(image: &JpegImage) -> Vec<XmpPacket> {
         let pos = match items.iter().position(|(g, _, _)| g == &guid) {
             Some(idx) => idx,
             None => {
+                if items.len() >= MAX_EXTENDED_XMP_GUIDS {
+                    continue;
+                }
+                let Some(next_total) = total_allocated.checked_add(total) else {
+                    continue;
+                };
+                if next_total > MAX_EXTENDED_XMP {
+                    continue;
+                }
+                total_allocated = next_total;
                 items.push((guid, seg.payload_offset(), vec![0u8; total]));
                 items.len() - 1
             }
@@ -534,6 +546,29 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         assert!(pkts[0].extended);
         assert_eq!(pkts[0].text, "<x></x>");
+
+        // Aggregate extended-XMP budget prevents unbounded RAM across distinct GUIDs.
+        let make_guid_seg = |tag: u8, tot: u32| {
+            let mut payload = XMP_EXT_ID.to_vec();
+            payload.extend_from_slice(&[tag; 32]);
+            payload.extend_from_slice(&tot.to_be_bytes());
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            payload.extend_from_slice(b"<x/>");
+            Segment {
+                marker: APP1,
+                offset: 0,
+                payload,
+            }
+        };
+        let multi = JpegImage {
+            index: 0,
+            offset: 0,
+            segments: vec![
+                make_guid_seg(b'A', MAX_EXTENDED_XMP as u32),
+                make_guid_seg(b'B', 16),
+            ],
+        };
+        assert_eq!(collect_xmp(&multi).len(), 1);
     }
 
     #[test]

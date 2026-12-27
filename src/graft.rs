@@ -845,7 +845,7 @@ fn graft_isobmff(
         .find(|b| b.box_type == "meta")
         .ok_or_else(|| GraftError("source ISOBMFF is missing required ftyp or meta box".into()))?;
 
-    let new_ftyp = rebuild_ftyp_with_tmap(ftyp_box);
+    let new_ftyp = rebuild_ftyp_with_tmap(ftyp_box)?;
     let new_meta = rebuild_isobmff_meta(
         &mut win,
         &top_boxes,
@@ -1035,7 +1035,10 @@ fn extract_isobmff_metadata(
     resolve_gain_map_metadata(&pri_xmp, &sec_xmp, pri_exif.as_ref())
 }
 
-fn rebuild_ftyp_with_tmap(ftyp_box: &isobmff::IsoBox) -> Vec<u8> {
+fn rebuild_ftyp_with_tmap(ftyp_box: &isobmff::IsoBox) -> Result<Vec<u8>, GraftError> {
+    if ftyp_box.payload.len() < 8 {
+        return Err(GraftError("source ISOBMFF has truncated ftyp box".into()));
+    }
     let mut body = ftyp_box.payload.clone();
     let mut has_tmap = false;
     let mut pos = 8;
@@ -1049,7 +1052,7 @@ fn rebuild_ftyp_with_tmap(ftyp_box: &isobmff::IsoBox) -> Vec<u8> {
     if !has_tmap {
         body.extend_from_slice(b"tmap");
     }
-    isobmff::pack_box("ftyp", &body)
+    Ok(isobmff::pack_box("ftyp", &body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1376,11 +1379,16 @@ fn append_ipma_entry(
     }
     let id_width = if version < 1 { 2 } else { 4 };
     let idx_width = if flags & 1 != 0 { 2 } else { 1 };
+    let new_count = entry_count
+        .checked_add(1)
+        .ok_or_else(|| GraftError("ipma entry count overflows u32".into()))?;
+    let prop_count = u8::try_from(prop_indices.len())
+        .map_err(|_| GraftError("ipma property association count overflows u8".into()))?;
     let mut body = Vec::new();
-    body.extend_from_slice(&(entry_count + 1).to_be_bytes());
+    body.extend_from_slice(&new_count.to_be_bytes());
     body.extend_from_slice(&payload[8..]);
     push_id(&mut body, item_id, id_width);
-    body.push(prop_indices.len() as u8);
+    body.push(prop_count);
     for &idx in prop_indices {
         if idx_width == 2 {
             body.extend_from_slice(&(idx as u16).to_be_bytes());
@@ -1490,7 +1498,9 @@ fn shift_iloc_offsets(iloc: &isobmff::IlocBox, shifts: &[(u64, u64, i128)]) -> i
                 return item.clone();
             }
             if iloc.base_offset_size > 0 && item.base_offset > 0 {
-                let first_abs = item.base_offset + item.extents.first().map_or(0, |e| e.offset);
+                let first_abs = item
+                    .base_offset
+                    .saturating_add(item.extents.first().map_or(0, |e| e.offset));
                 let delta = delta_for_offset(first_abs, shifts);
                 let shifted = (item.base_offset as i128 + delta).max(0) as u64;
                 isobmff::IlocItem {
@@ -1607,7 +1617,8 @@ fn float_to_rational(value: f64) -> (i128, i128) {
         let shift = -exp2;
         if shift > 62 {
             let scaled = (abs * MAX_DENOMINATOR as f64).round() as i128;
-            return (sign * scaled, MAX_DENOMINATOR);
+            let g = gcd(scaled, MAX_DENOMINATOR);
+            return (sign * (scaled / g), MAX_DENOMINATOR / g);
         }
         (mant, 1i128 << shift)
     };
@@ -1754,6 +1765,8 @@ mod tests {
         assert!(patch_iinf(&[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], 5).is_err());
         assert!(patch_iref(&[0, 0, 0], 5, 1, 2).is_err());
         assert!(append_ipma_entry(&[0, 0, 0, 0, 0, 0, 0], 5, &[1]).is_err());
+        assert!(append_ipma_entry(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF], 5, &[1]).is_err());
+        assert!(append_ipma_entry(&[0, 0, 0, 0, 0, 0, 0, 0], 5, &vec![1u32; 256]).is_err());
 
         // iinf v0 -> v1 upgrade when tmap_id > u16::MAX.
         let iinf_v0 = [0u8, 0, 0, 0, 0, 0];
@@ -1854,6 +1867,7 @@ mod tests {
         assert!((un as f64 / ud as f64 - 3_000_000_000.5).abs() <= 1.0);
         assert_eq!(to_unsigned_rational(5_000_000_000.0), (u32::MAX, 1));
         assert_eq!(to_unsigned_rational(1.0 / 64.0), (1, 64));
+        assert_eq!(to_unsigned_rational(1e-5), (1, 100_000));
     }
 
     #[test]
@@ -1882,12 +1896,17 @@ mod tests {
             payload: b"heic\x00\x00\x00\x00mif1".to_vec(),
             truncated: false,
         };
-        let once = rebuild_ftyp_with_tmap(&ftyp);
+        let once = rebuild_ftyp_with_tmap(&ftyp).unwrap();
         assert!(once.ends_with(b"tmap"));
         let already = isobmff::IsoBox {
             payload: once[8..].to_vec(),
+            ..ftyp.clone()
+        };
+        assert_eq!(rebuild_ftyp_with_tmap(&already).unwrap(), once);
+        let short = isobmff::IsoBox {
+            payload: b"heic".to_vec(),
             ..ftyp
         };
-        assert_eq!(rebuild_ftyp_with_tmap(&already), once);
+        assert!(rebuild_ftyp_with_tmap(&short).is_err());
     }
 }
