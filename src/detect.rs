@@ -204,9 +204,11 @@ fn error_report(path: PathBuf, container: &str, size: u64, error: String) -> Fil
 }
 
 fn gain_map_metadata_from(
-    meta: graft::IsoGainMapMetadata,
-    source: impl Into<String>,
-) -> (f64, GainMapMetadata) {
+    parsed: Option<(graft::IsoGainMapMetadata, String)>,
+) -> (Option<f64>, Option<GainMapMetadata>) {
+    let Some((meta, source)) = parsed else {
+        return (None, None);
+    };
     let stops = graft::round_stops(meta.alternate_hdr_headroom);
     let channels = meta
         .channels
@@ -220,13 +222,13 @@ fn gain_map_metadata_from(
         })
         .collect();
     (
-        stops,
-        GainMapMetadata {
-            source: source.into(),
+        Some(stops),
+        Some(GainMapMetadata {
+            source,
             base_hdr_headroom: graft::round_stops(meta.base_hdr_headroom),
             alternate_hdr_headroom: stops,
             channels,
-        },
+        }),
     )
 }
 
@@ -372,12 +374,7 @@ fn classify_jpeg(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, Stri
                     jpeg::read_exif(primary).as_ref(),
                 )
             });
-        let (stops, meta_json) = parsed
-            .map(|(m, src)| {
-                let (s, md) = gain_map_metadata_from(m, src);
-                (Some(s), Some(md))
-            })
-            .unwrap_or((None, None));
+        let (stops, meta_json) = gain_map_metadata_from(parsed);
         (mismatch, stops, meta_json)
     } else {
         (None, None, None)
@@ -718,12 +715,7 @@ fn classify_isobmff(
             let gm_id = gain_map.as_ref()?.item_id?;
             graft::extract_isobmff_metadata_opt(win, m, pri_id, gm_id)
         });
-        let (stops, meta_json) = parsed
-            .map(|(m, src)| {
-                let (s, md) = gain_map_metadata_from(m, src);
-                (Some(s), Some(md))
-            })
-            .unwrap_or((None, None));
+        let (stops, meta_json) = gain_map_metadata_from(parsed);
         (mismatch, stops, meta_json)
     } else {
         (None, None, None)
@@ -755,6 +747,9 @@ fn item_exists_with_payload(meta: &isobmff::MetaBox, known_ids: &HashSet<u32>, i
     let Some(entry) = iloc.get(id) else {
         return true;
     };
+    if entry.construction_method == 1 && meta.idat_offset.is_none() {
+        return false;
+    }
     if entry.extents.is_empty() {
         return false;
     }
@@ -1264,6 +1259,33 @@ mod tests {
             &[],
         );
         assert_eq!(f_empty.resolve("ISOBMFF").0, ORPHANED);
+
+        // idat-relative iloc entry with no idat box -> orphaned.
+        let idat_missing = isobmff::IlocBox {
+            version: 1,
+            offset_size: 4,
+            length_size: 4,
+            base_offset_size: 0,
+            index_size: 0,
+            items: vec![isobmff::IlocItem {
+                item_id: 3,
+                construction_method: 1,
+                data_ref_index: 0,
+                base_offset: 0,
+                extents: vec![isobmff::IlocExtent {
+                    index: 0,
+                    offset: 0,
+                    length: 22,
+                }],
+            }],
+        };
+        let mut f_no_idat = Findings::new();
+        rule_iso_heif(
+            &mut f_no_idat,
+            &base_meta(dimg(vec![1, 2]), Some(idat_missing)),
+            &[],
+        );
+        assert_eq!(f_no_idat.resolve("ISOBMFF").0, ORPHANED);
 
         // Valid 2-input dimg linkage -> iso-heif pointing to gain map item 2.
         let mut f_ok = Findings::new();
