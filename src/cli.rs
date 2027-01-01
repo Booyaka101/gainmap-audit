@@ -387,16 +387,18 @@ fn run_diff(
     let failed = diffs.iter().any(|d| {
         fail_on.contains(&d.verdict)
             || d.verdict == crate::pairing::ERROR
-            || (check_orient
-                && (d
-                    .source
-                    .as_ref()
-                    .is_some_and(|s| s.orientation_mismatch.is_some())
-                    || d.export
-                        .as_ref()
-                        .is_some_and(|e| e.orientation_mismatch.is_some())))
+            || (check_orient && diff_has_orientation_mismatch(d))
     });
     Ok(if failed { EXIT_FINDINGS } else { EXIT_OK })
+}
+
+fn diff_has_orientation_mismatch(d: &crate::pairing::Diff) -> bool {
+    d.source
+        .iter()
+        .chain(d.export.iter())
+        .chain(&d.extra_sources)
+        .chain(&d.extra_exports)
+        .any(|r| r.orientation_mismatch.is_some())
 }
 
 fn run_graft(
@@ -606,6 +608,8 @@ mod tests {
             rules_fired: Vec::new(),
             ultrahdr: None,
             orientation_mismatch: Some("rotated".into()),
+            headroom_stops: None,
+            gain_map_metadata: None,
         };
         assert!(!report_fails(&r, &fail_on));
         fail_on.insert(detect::ORIENTATION_MISMATCH.into());
@@ -628,11 +632,47 @@ mod tests {
             rules_fired: Vec::new(),
             ultrahdr: None,
             orientation_mismatch: None,
+            headroom_stops: None,
+            gain_map_metadata: None,
         }];
         let mut err = Vec::new();
         attach_ultrahdr(&mut reports, Some("definitely-missing-uhdr-tool"), &mut err);
         let msg = String::from_utf8(err).unwrap();
         assert!(msg.contains("warning"));
         assert!(msg.contains("skipping verification"));
+    }
+
+    #[test]
+    fn diff_has_orientation_mismatch_checks_extra_sources_and_exports() {
+        let base_report = |mismatch: Option<&str>| FileReport {
+            path: PathBuf::from("a.jpg"),
+            state: detect::ISO_JPEG.into(),
+            container: "jpeg".into(),
+            size: 10,
+            evidence: Vec::new(),
+            gain_map: None,
+            error: None,
+            rules_fired: Vec::new(),
+            ultrahdr: None,
+            orientation_mismatch: mismatch.map(Into::into),
+            headroom_stops: None,
+            gain_map_metadata: None,
+        };
+        let mut d = crate::pairing::Diff {
+            stem: "a".into(),
+            verdict: "ambiguous".into(),
+            source: Some(base_report(None)),
+            export: Some(base_report(None)),
+            extra_sources: Vec::new(),
+            extra_exports: Vec::new(),
+            match_method: "stem".into(),
+            dhash_distance: None,
+        };
+        assert!(!diff_has_orientation_mismatch(&d));
+        d.extra_sources.push(base_report(Some("rotated")));
+        assert!(diff_has_orientation_mismatch(&d));
+        d.extra_sources.clear();
+        d.extra_exports.push(base_report(Some("transposed")));
+        assert!(diff_has_orientation_mismatch(&d));
     }
 }

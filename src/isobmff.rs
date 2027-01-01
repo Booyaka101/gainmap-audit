@@ -8,6 +8,9 @@ use crate::reader::{FileError, FileWindow};
 pub const MAX_PAYLOAD: usize = 1 << 20;
 pub const APPLE_GAIN_MAP_AUX: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
 pub const TMAP_ITEM_TYPE: &str = "tmap";
+pub const IMAGE_BRANDS: &[&str] = &[
+    "heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis", "heim", "heis", "tmap",
+];
 
 fn is_plain_container(t: &str) -> bool {
     matches!(t, "iprp" | "ipco" | "grpl" | "dinf" | "sinf" | "ipro")
@@ -91,6 +94,7 @@ pub struct MetaBox {
     pub idat_size: u64,
     pub ipco_types: Vec<String>,
     pub ipma_associations: HashMap<u32, Vec<u32>>,
+    pub group_ids: Vec<u32>,
 }
 
 impl MetaBox {
@@ -104,9 +108,9 @@ impl MetaBox {
     pub fn references_from(&self, item_id: u32, ref_type: &str) -> Vec<u32> {
         self.references
             .iter()
-            .find(|r| r.from_id == item_id && r.ref_type == ref_type)
-            .map(|r| r.to_ids.clone())
-            .unwrap_or_default()
+            .filter(|r| r.from_id == item_id && r.ref_type == ref_type)
+            .flat_map(|r| r.to_ids.iter().copied())
+            .collect()
     }
 
     pub fn references_to(&self, item_id: u32, ref_type: &str) -> Vec<u32> {
@@ -125,8 +129,43 @@ impl MetaBox {
     }
 }
 
-pub fn is_isobmff(head: &[u8]) -> bool {
+pub fn is_ftyp(head: &[u8]) -> bool {
     head.len() >= 12 && &head[4..8] == b"ftyp"
+}
+
+pub fn has_image_brand(brands: &[String]) -> bool {
+    brands.iter().any(|b| IMAGE_BRANDS.contains(&b.as_str()))
+}
+
+pub fn is_isobmff(head: &[u8]) -> bool {
+    if !is_ftyp(head) {
+        return false;
+    }
+    let raw_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    let ftyp_end = if raw_size == 0 {
+        head.len()
+    } else if raw_size < 12 {
+        return false;
+    } else {
+        raw_size.min(head.len())
+    };
+    if IMAGE_BRANDS.iter().any(|b| b.as_bytes() == &head[8..12]) {
+        return true;
+    }
+    if ftyp_end < 16 {
+        return false;
+    }
+    let mut pos = 16;
+    while pos + 4 <= ftyp_end {
+        if IMAGE_BRANDS
+            .iter()
+            .any(|b| b.as_bytes() == &head[pos..pos + 4])
+        {
+            return true;
+        }
+        pos += 4;
+    }
+    false
 }
 
 pub fn brands(win: &mut FileWindow) -> Result<Vec<String>, FileError> {
@@ -273,12 +312,23 @@ pub fn read_meta(win: &mut FileWindow) -> Result<Option<MetaBox>, FileError> {
     let mut iloc = None;
     let mut idat_offset = None;
     let mut idat_size = 0u64;
+    let mut group_ids = Vec::new();
 
     for b in walk(win, start, end, 1)? {
         match b.box_type.as_str() {
             "pitm" => primary = parse_pitm(&b.payload),
             "iinf" => items = parse_iinf(&b.payload),
             "iref" => references = parse_iref(&b.payload),
+            "grpl" => {
+                for g in iter_boxes(win, b.body_offset(), b.offset + b.size)? {
+                    if g.size.saturating_sub(g.header_size) >= 8 {
+                        let hdr = win.read_at(g.body_offset(), 8)?;
+                        if let Some(gid) = read_u32(&hdr, 4, true) {
+                            group_ids.push(gid);
+                        }
+                    }
+                }
+            }
             "auxC" => {
                 let aux = parse_auxc(&b.payload);
                 if !aux.is_empty() {
@@ -327,6 +377,7 @@ pub fn read_meta(win: &mut FileWindow) -> Result<Option<MetaBox>, FileError> {
         idat_size,
         ipco_types,
         ipma_associations: associations,
+        group_ids,
     }))
 }
 
@@ -527,6 +578,35 @@ pub fn parse_iref(payload: &[u8]) -> Vec<ItemReference> {
         pos = next;
     }
     refs
+}
+
+pub fn parse_grpl_group_ids(payload: &[u8]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= payload.len() {
+        let mut size = read_u32(payload, pos, true).unwrap_or(0) as usize;
+        let mut header_size = 8usize;
+        if size == 1 {
+            let Some(ext) = read_u64(payload, pos + 8) else {
+                break;
+            };
+            let Ok(ext_sz) = usize::try_from(ext) else {
+                break;
+            };
+            size = ext_sz;
+            header_size = 16;
+        } else if size == 0 {
+            size = payload.len() - pos;
+        }
+        if size < header_size + 8 || pos.checked_add(size).is_none_or(|e| e > payload.len()) {
+            break;
+        }
+        if let Some(gid) = read_u32(payload, pos + header_size + 4, true) {
+            ids.push(gid);
+        }
+        pos += size;
+    }
+    ids
 }
 
 fn parse_auxc(payload: &[u8]) -> String {
@@ -911,5 +991,71 @@ mod tests {
         let mut win = FileWindow::open(tmp.path()).unwrap();
         let size = win.size;
         assert!(iter_boxes(&mut win, 0, size).unwrap().is_empty());
+    }
+
+    #[test]
+    fn is_isobmff_filters_to_still_image_brands_and_respects_ftyp_bounds() {
+        let mp4 = pack_box("ftyp", b"isom\x00\x00\x02\x00isommp41");
+        let mov = pack_box("ftyp", b"qt  \x00\x00\x02\x00qt  ");
+        let m4a = pack_box("ftyp", b"M4A \x00\x00\x00\x00M4A mp42");
+        let cr3 = pack_box("ftyp", b"crx \x00\x00\x00\x01crx isom");
+        assert!(!is_isobmff(&mp4));
+        assert!(!is_isobmff(&mov));
+        assert!(!is_isobmff(&m4a));
+        assert!(!is_isobmff(&cr3));
+
+        // Do not read compatible brands past the end of ftyp into a following box.
+        let mut mp4_then_mdat = mp4.clone();
+        mp4_then_mdat.extend_from_slice(&pack_box("mdat", b"heic"));
+        assert!(!is_isobmff(&mp4_then_mdat));
+
+        let heic_major = pack_box("ftyp", b"heic\x00\x00\x00\x00");
+        let compat_avif = pack_box("ftyp", b"isom\x00\x00\x00\x00avif");
+        assert!(is_isobmff(&heic_major));
+        assert!(is_isobmff(&compat_avif));
+        assert!(!is_isobmff(b"short"));
+    }
+
+    #[test]
+    fn references_from_collects_all_matching_sub_boxes_and_parses_grpl_ids() {
+        let meta = MetaBox {
+            offset: 0,
+            primary_item: Some(1),
+            items: Vec::new(),
+            references: vec![
+                ItemReference {
+                    ref_type: "dimg".into(),
+                    from_id: 10,
+                    to_ids: vec![1],
+                },
+                ItemReference {
+                    ref_type: "cdsc".into(),
+                    from_id: 10,
+                    to_ids: vec![99],
+                },
+                ItemReference {
+                    ref_type: "dimg".into(),
+                    from_id: 10,
+                    to_ids: vec![2],
+                },
+            ],
+            aux_types: Vec::new(),
+            aux_type_items: HashMap::new(),
+            item_dimensions: HashMap::new(),
+            item_rotations: HashMap::new(),
+            item_mirrors: HashMap::new(),
+            iloc: None,
+            idat_offset: None,
+            idat_size: 0,
+            ipco_types: Vec::new(),
+            ipma_associations: HashMap::new(),
+            group_ids: Vec::new(),
+        };
+        assert_eq!(meta.references_from(10, "dimg"), vec![1, 2]);
+
+        let mut grpl = Vec::new();
+        grpl.extend_from_slice(&pack_full_box("altr", 0, 0, &[0, 0, 0, 42, 0, 0, 0, 0]));
+        grpl.extend_from_slice(&pack_full_box("ster", 0, 0, &[0, 0, 0, 77, 0, 0, 0, 0]));
+        assert_eq!(parse_grpl_group_ids(&grpl), vec![42, 77]);
     }
 }

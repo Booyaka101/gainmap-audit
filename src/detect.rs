@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::reader::FileWindow;
-use crate::{exif, isobmff, jpeg, xmp};
+use crate::{exif, graft, isobmff, jpeg, xmp};
 
 pub const NONE: &str = "none";
 pub const ULTRAHDR: &str = "ultrahdr";
@@ -58,6 +58,14 @@ pub struct GainMap {
     pub item_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct GainMapMetadata {
+    pub source: String,
+    pub base_hdr_headroom: f64,
+    pub alternate_hdr_headroom: f64,
+    pub channels: Vec<graft::IsoGainMapChannel>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileReport {
     pub path: PathBuf,
@@ -70,6 +78,8 @@ pub struct FileReport {
     pub rules_fired: Vec<String>,
     pub ultrahdr: Option<String>,
     pub orientation_mismatch: Option<String>,
+    pub headroom_stops: Option<f64>,
+    pub gain_map_metadata: Option<GainMapMetadata>,
 }
 
 #[derive(Serialize)]
@@ -86,6 +96,10 @@ pub struct FileReportJson<'a> {
     pub orientation_mismatch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ultrahdr: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom_stops: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gain_map_metadata: Option<&'a GainMapMetadata>,
 }
 
 impl FileReport {
@@ -105,6 +119,8 @@ impl FileReport {
             error: self.error.as_deref(),
             orientation_mismatch: self.orientation_mismatch.as_deref(),
             ultrahdr: self.ultrahdr.as_deref(),
+            headroom_stops: self.headroom_stops,
+            gain_map_metadata: self.gain_map_metadata.as_ref(),
         }
     }
 }
@@ -182,7 +198,46 @@ fn error_report(path: PathBuf, container: &str, size: u64, error: String) -> Fil
         rules_fired: Vec::new(),
         ultrahdr: None,
         orientation_mismatch: None,
+        headroom_stops: None,
+        gain_map_metadata: None,
     }
+}
+
+fn gain_map_metadata_from(
+    meta: graft::IsoGainMapMetadata,
+    source: impl Into<String>,
+) -> (f64, GainMapMetadata) {
+    let stops = graft::round_stops(meta.alternate_hdr_headroom);
+    let channels = meta
+        .channels
+        .into_iter()
+        .map(|c| graft::IsoGainMapChannel {
+            gain_map_min: graft::round_stops(c.gain_map_min),
+            gain_map_max: graft::round_stops(c.gain_map_max),
+            gamma: graft::round_stops(c.gamma),
+            base_offset: graft::round_stops(c.base_offset),
+            alternate_offset: graft::round_stops(c.alternate_offset),
+        })
+        .collect();
+    (
+        stops,
+        GainMapMetadata {
+            source: source.into(),
+            base_hdr_headroom: graft::round_stops(meta.base_hdr_headroom),
+            alternate_hdr_headroom: stops,
+            channels,
+        },
+    )
+}
+
+fn unique_brands(brands: &[String]) -> Vec<String> {
+    let mut uniq = Vec::new();
+    for b in brands {
+        if !uniq.contains(b) {
+            uniq.push(b.clone());
+        }
+    }
+    uniq
 }
 
 fn container_of(head: &[u8]) -> &'static str {
@@ -208,7 +263,11 @@ pub fn open_media(path: &Path) -> Option<(FileWindow, MediaKind)> {
     let head = win.read_at(0, 16).ok()?;
     let kind = if jpeg::is_jpeg(&head) {
         MediaKind::Jpeg
-    } else if isobmff::is_isobmff(&head) {
+    } else if isobmff::is_ftyp(&head) {
+        let brands = isobmff::brands(&mut win).ok()?;
+        if !isobmff::has_image_brand(&brands) {
+            return None;
+        }
         MediaKind::Isobmff
     } else {
         return None;
@@ -233,8 +292,23 @@ pub fn classify(path: &Path) -> FileReport {
         return classify_jpeg(&mut win, resolved)
             .unwrap_or_else(|e| error_report(path.to_path_buf(), "jpeg", win.size, e));
     }
-    if isobmff::is_isobmff(&head) {
-        return classify_isobmff(&mut win, resolved)
+    if isobmff::is_ftyp(&head) {
+        let compatible = match isobmff::brands(&mut win) {
+            Ok(b) => b,
+            Err(e) => return error_report(resolved, "unknown", win.size, e.to_string()),
+        };
+        if !isobmff::has_image_brand(&compatible) {
+            let msg = if compatible.is_empty() {
+                "not a JPEG, HEIC or AVIF file".into()
+            } else {
+                format!(
+                    "unsupported ISOBMFF container (brands {}): not a HEIC or AVIF image",
+                    unique_brands(&compatible).join(", ")
+                )
+            };
+            return error_report(resolved, "unknown", win.size, msg);
+        }
+        return classify_isobmff(&mut win, resolved, compatible)
             .unwrap_or_else(|e| error_report(path.to_path_buf(), "isobmff", win.size, e));
     }
     error_report(
@@ -279,15 +353,34 @@ fn classify_jpeg(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, Stri
         .collect();
 
     rule_ultrahdr(&mut found, &images, &primary_packets, index.as_ref());
-    rule_iso_jpeg(&mut found, primary);
+    rule_iso_jpeg(&mut found, &images, index.as_ref());
     rule_apple_jpeg(&mut found, &secondary_xmp, index.as_ref());
     rule_orphaned(&mut found, index.as_ref(), &secondary_xmp);
 
     let (state, gain_map, fired) = found.resolve("JPEG");
-    let mismatch = if is_gain_map_state(state) {
-        check_jpeg_orientation(&mut found, &images, gain_map.as_ref(), index.as_ref())
+    let (mismatch, headroom_stops, gain_map_metadata) = if is_gain_map_state(state) {
+        let mismatch =
+            check_jpeg_orientation(&mut found, &images, gain_map.as_ref(), index.as_ref());
+        let pri_xmp: Vec<xmp::Xmp> = primary_packets.iter().map(|(_, p)| p.clone()).collect();
+        let sec_xmp: Vec<xmp::Xmp> = secondary_xmp.iter().map(|(_, p)| p.clone()).collect();
+        let parsed = decode_jpeg_iso_metadata(&images, gain_map.as_ref(), index.as_ref())
+            .map(|m| (m, "iso-app2".to_string()))
+            .or_else(|| {
+                graft::parse_gain_map_metadata_opt(
+                    &pri_xmp,
+                    &sec_xmp,
+                    jpeg::read_exif(primary).as_ref(),
+                )
+            });
+        let (stops, meta_json) = parsed
+            .map(|(m, src)| {
+                let (s, md) = gain_map_metadata_from(m, src);
+                (Some(s), Some(md))
+            })
+            .unwrap_or((None, None));
+        (mismatch, stops, meta_json)
     } else {
-        None
+        (None, None, None)
     };
 
     Ok(FileReport {
@@ -301,7 +394,33 @@ fn classify_jpeg(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, Stri
         rules_fired: fired,
         ultrahdr: None,
         orientation_mismatch: mismatch,
+        headroom_stops,
+        gain_map_metadata,
     })
+}
+
+fn decode_jpeg_iso_metadata(
+    images: &[jpeg::JpegImage],
+    gain_map: Option<&GainMap>,
+    index: Option<&jpeg::MpfIndex>,
+) -> Option<graft::IsoGainMapMetadata> {
+    let mut order: Vec<usize> = Vec::with_capacity(2);
+    if let Some(gm_idx) = locate_jpeg_gain_map_index(images, gain_map, index) {
+        order.push(gm_idx);
+    }
+    order.push(0);
+    for idx in order {
+        for seg in &images[idx].segments {
+            if seg.marker == jpeg::APP2 && seg.payload.starts_with(ISO_NAMESPACE) {
+                if let Ok(meta) =
+                    graft::IsoGainMapMetadata::decode(&seg.payload[ISO_NAMESPACE.len()..])
+                {
+                    return Some(meta);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn rule_ultrahdr(
@@ -350,24 +469,30 @@ fn rule_ultrahdr(
     }
 }
 
+fn locate_secondary_gain_map<'a>(
+    index: Option<&'a jpeg::MpfIndex>,
+    images: &[jpeg::JpegImage],
+) -> Option<(Option<&'a jpeg::MpfImage>, u64, &'static str)> {
+    match index {
+        None => images.get(1).map(|i| (None, i.offset, "appended")),
+        Some(idx) => {
+            let parsed: HashSet<u64> = images[1..].iter().map(|i| i.offset).collect();
+            let ent = idx
+                .gain_map_candidates()
+                .into_iter()
+                .find(|c| c.size > 0 && parsed.contains(&c.offset))?;
+            Some((Some(ent), ent.offset, "mpf"))
+        }
+    }
+}
+
 fn container_gain_map(
     packet: &xmp::Xmp,
     index: Option<&jpeg::MpfIndex>,
     images: &[jpeg::JpegImage],
 ) -> Option<GainMap> {
     let item = packet.gain_map_item();
-    let (entry, offset, source) = match index {
-        None => (None, images.get(1).map(|i| i.offset), "appended"),
-        Some(idx) => {
-            let parsed: HashSet<u64> = images[1..].iter().map(|i| i.offset).collect();
-            let ent = idx
-                .gain_map_candidates()
-                .into_iter()
-                .find(|c| parsed.contains(&c.offset));
-            (ent, ent.map(|e| e.offset), "mpf")
-        }
-    };
-    let offset = offset?;
+    let (entry, offset, source) = locate_secondary_gain_map(index, images)?;
     let length = item
         .as_ref()
         .and_then(|i| i.length.filter(|&l| l > 0))
@@ -412,44 +537,52 @@ fn check_container_length(
     }
 }
 
-fn rule_iso_jpeg(found: &mut Findings, primary: &jpeg::JpegImage) {
+fn rule_iso_jpeg(found: &mut Findings, images: &[jpeg::JpegImage], index: Option<&jpeg::MpfIndex>) {
+    let Some(primary) = images.first() else {
+        return;
+    };
     for seg in &primary.segments {
         if seg.marker != jpeg::APP2 {
             continue;
         }
-        if seg.payload.starts_with(ISO_NAMESPACE) {
+        let (source, claim) = if seg.payload.starts_with(ISO_NAMESPACE) {
             let extra = seg.payload.len() - ISO_NAMESPACE.len();
-            found.fire(
-                ISO_JPEG,
+            (
+                "iso-app2",
                 format!(
                     "APP2 identifier urn:iso:std:iso:ts:21496:-1 ({extra} bytes of ISO 21496-1 metadata)"
                 ),
-                Some(seg.payload_offset()),
-                Some(GainMap {
-                    source: "iso-app2".into(),
-                    offset: Some(seg.payload_offset()),
-                    length: None,
-                    mime: String::new(),
-                    item_id: None,
-                }),
-            );
-            return;
-        }
-        if seg.payload.starts_with(ISO_NAMESPACE_PREFIX) {
-            found.fire(
+            )
+        } else if seg.payload.starts_with(ISO_NAMESPACE_PREFIX) {
+            (
+                "iso-app2-prefix",
+                "APP2 identifier urn:iso:std:iso:ts:21496 (pre-final prefix, not the full :-1 literal)"
+                    .into(),
+            )
+        } else {
+            continue;
+        };
+        match locate_secondary_gain_map(index, images) {
+            Some((entry, offset, _)) => found.fire(
                 ISO_JPEG,
-                "APP2 identifier urn:iso:std:iso:ts:21496 (pre-final prefix, not the full :-1 literal)",
+                claim,
                 Some(seg.payload_offset()),
                 Some(GainMap {
-                    source: "iso-app2-prefix".into(),
-                    offset: Some(seg.payload_offset()),
-                    length: None,
-                    mime: String::new(),
+                    source: source.into(),
+                    offset: Some(offset),
+                    length: entry.map(|e| e.size as u64),
+                    mime: "image/jpeg".into(),
                     item_id: None,
                 }),
-            );
-            return;
+            ),
+            None => found.fire(
+                ORPHANED,
+                format!("{claim}, but no secondary gain map image exists in the file"),
+                Some(seg.payload_offset()),
+                None,
+            ),
         }
+        return;
     }
 }
 
@@ -537,16 +670,14 @@ fn rule_orphaned(
     );
 }
 
-fn classify_isobmff(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, String> {
+fn classify_isobmff(
+    win: &mut FileWindow,
+    path: PathBuf,
+    compatible: Vec<String>,
+) -> Result<FileReport, String> {
     let mut found = Findings::new();
-    let compatible = isobmff::brands(win).map_err(|e| e.to_string())?;
     if !compatible.is_empty() {
-        let mut uniq = Vec::new();
-        for b in &compatible {
-            if !uniq.contains(b) {
-                uniq.push(b.clone());
-            }
-        }
+        let uniq = unique_brands(&compatible);
         found.note("ftyp", format!("brands {}", uniq.join(", ")), Some(0));
     }
 
@@ -567,11 +698,35 @@ fn classify_isobmff(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, S
     }
 
     let (state, gain_map, fired) = found.resolve("ISOBMFF");
-    let mismatch = if is_gain_map_state(state) {
-        meta.as_ref()
-            .and_then(|m| check_isobmff_orientation(&mut found, win, m, gain_map.as_ref()))
+    let (mismatch, headroom_stops, gain_map_metadata) = if is_gain_map_state(state) {
+        let mismatch = meta
+            .as_ref()
+            .and_then(|m| check_isobmff_orientation(&mut found, win, m, gain_map.as_ref()));
+        let parsed = meta.as_ref().and_then(|m| {
+            if state == ISO_HEIF {
+                if let Some(tmap_item) = m.items_of_type(isobmff::TMAP_ITEM_TYPE).first() {
+                    if let Some(blob) =
+                        isobmff::read_item_data(win, m, tmap_item.item_id, isobmff::MAX_PAYLOAD)
+                    {
+                        if let Ok(decoded) = graft::IsoGainMapMetadata::decode_tmap_payload(&blob) {
+                            return Some((decoded, "iso-tmap".to_string()));
+                        }
+                    }
+                }
+            }
+            let pri_id = m.primary_item?;
+            let gm_id = gain_map.as_ref()?.item_id?;
+            graft::extract_isobmff_metadata_opt(win, m, pri_id, gm_id)
+        });
+        let (stops, meta_json) = parsed
+            .map(|(m, src)| {
+                let (s, md) = gain_map_metadata_from(m, src);
+                (Some(s), Some(md))
+            })
+            .unwrap_or((None, None));
+        (mismatch, stops, meta_json)
     } else {
-        None
+        (None, None, None)
     };
 
     Ok(FileReport {
@@ -585,7 +740,29 @@ fn classify_isobmff(win: &mut FileWindow, path: PathBuf) -> Result<FileReport, S
         rules_fired: fired,
         ultrahdr: None,
         orientation_mismatch: mismatch,
+        headroom_stops,
+        gain_map_metadata,
     })
+}
+
+fn item_exists_with_payload(meta: &isobmff::MetaBox, known_ids: &HashSet<u32>, id: u32) -> bool {
+    if !known_ids.contains(&id) {
+        return false;
+    }
+    let Some(iloc) = meta.iloc.as_ref() else {
+        return true;
+    };
+    let Some(entry) = iloc.get(id) else {
+        return true;
+    };
+    if entry.extents.is_empty() {
+        return false;
+    }
+    if iloc.length_size > 0 {
+        entry.extents.iter().any(|e| e.length > 0)
+    } else {
+        true
+    }
 }
 
 fn rule_iso_heif(found: &mut Findings, meta: &isobmff::MetaBox, compatible: &[String]) {
@@ -597,6 +774,7 @@ fn rule_iso_heif(found: &mut Findings, meta: &isobmff::MetaBox, compatible: &[St
         return;
     };
     let inputs = meta.references_from(item.item_id, "dimg");
+    let known_ids: HashSet<u32> = meta.items.iter().map(|i| i.item_id).collect();
     let mut detail = format!("iinf item {} has item_type tmap", item.item_id);
     if !inputs.is_empty() {
         let names: Vec<String> = inputs.iter().map(u32::to_string).collect();
@@ -605,12 +783,49 @@ fn rule_iso_heif(found: &mut Findings, meta: &isobmff::MetaBox, compatible: &[St
             names.join(", ")
         ));
     } else {
-        detail.push_str(" but no iref dimg links it to a base image");
+        detail.push_str(" but no iref dimg links it to a base and gain map pair");
     }
     if compatible.iter().any(|b| b == isobmff::TMAP_ITEM_TYPE) {
         detail.push_str("; ftyp declares the tmap brand");
     }
-    let gain_input = inputs.get(1).copied();
+    let invalid_reason = if inputs.len() < 2 {
+        Some(if inputs.is_empty() {
+            "missing iref dimg linkage".into()
+        } else {
+            format!(
+                "iref dimg lists only {} item(s), need base and gain map",
+                inputs.len()
+            )
+        })
+    } else if inputs[0] == inputs[1] {
+        Some(format!(
+            "iref dimg points both base and gain map to item {}",
+            inputs[0]
+        ))
+    } else if !item_exists_with_payload(meta, &known_ids, inputs[0])
+        || !item_exists_with_payload(meta, &known_ids, inputs[1])
+    {
+        Some(format!(
+            "iref dimg item {} or {} is missing from iinf or has an empty iloc extent",
+            inputs[0], inputs[1]
+        ))
+    } else if !item_exists_with_payload(meta, &known_ids, item.item_id) {
+        Some(format!(
+            "tmap item {} has an empty iloc extent",
+            item.item_id
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = invalid_reason {
+        found.fire(
+            ORPHANED,
+            format!("{detail}; {reason}"),
+            Some(meta.offset),
+            None,
+        );
+        return;
+    }
     found.fire(
         ISO_HEIF,
         detail,
@@ -620,7 +835,7 @@ fn rule_iso_heif(found: &mut Findings, meta: &isobmff::MetaBox, compatible: &[St
             offset: None,
             length: None,
             mime: String::new(),
-            item_id: Some(gain_input.unwrap_or(item.item_id)),
+            item_id: Some(inputs[1]),
         }),
     );
 }
@@ -933,8 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn rule_iso_jpeg_recognizes_pre_final_prefix_and_full_namespace() {
-        let mut f = Findings::new();
+    fn rule_iso_jpeg_requires_secondary_and_recognizes_prefix_and_full_namespace() {
         let pri = jpeg::JpegImage {
             index: 0,
             offset: 0,
@@ -944,10 +1158,119 @@ mod tests {
                 payload: b"urn:iso:std:iso:ts:21496\x00".to_vec(),
             }],
         };
-        rule_iso_jpeg(&mut f, &pri);
-        let (state, gm, _) = f.resolve("JPEG");
+        let mut f_ok = Findings::new();
+        rule_iso_jpeg(&mut f_ok, &[pri.clone(), stub_img(1, 100)], None);
+        let (state, gm, _) = f_ok.resolve("JPEG");
         assert_eq!(state, ISO_JPEG);
         assert_eq!(gm.unwrap().source, "iso-app2-prefix");
+
+        // Stripped pre-final prefix and full :-1 namespace both classify as orphaned.
+        let mut f_prefix_orphan = Findings::new();
+        rule_iso_jpeg(&mut f_prefix_orphan, &[pri], None);
+        let (state, gm, _) = f_prefix_orphan.resolve("JPEG");
+        assert_eq!(state, ORPHANED);
+        assert!(gm.is_none());
+
+        let pri_full = jpeg::JpegImage {
+            index: 0,
+            offset: 0,
+            segments: vec![jpeg::Segment {
+                marker: jpeg::APP2,
+                offset: 2,
+                payload: b"urn:iso:std:iso:ts:21496:-1\x00\x00\x00\x00\x00".to_vec(),
+            }],
+        };
+        let mut f_full_orphan = Findings::new();
+        rule_iso_jpeg(&mut f_full_orphan, &[pri_full], None);
+        let (state, gm, _) = f_full_orphan.resolve("JPEG");
+        assert_eq!(state, ORPHANED);
+        assert!(gm.is_none());
+    }
+
+    #[test]
+    fn rule_iso_heif_validates_dimg_linkage_and_iloc_payloads() {
+        let base_meta =
+            |refs: Vec<isobmff::ItemReference>, iloc: Option<isobmff::IlocBox>| isobmff::MetaBox {
+                offset: 12,
+                primary_item: Some(1),
+                items: vec![
+                    isobmff::ItemInfo {
+                        item_id: 1,
+                        item_type: "hvc1".into(),
+                        name: String::new(),
+                    },
+                    isobmff::ItemInfo {
+                        item_id: 2,
+                        item_type: "hvc1".into(),
+                        name: String::new(),
+                    },
+                    isobmff::ItemInfo {
+                        item_id: 3,
+                        item_type: "tmap".into(),
+                        name: String::new(),
+                    },
+                ],
+                references: refs,
+                aux_types: Vec::new(),
+                aux_type_items: HashMap::new(),
+                item_dimensions: HashMap::new(),
+                item_rotations: HashMap::new(),
+                item_mirrors: HashMap::new(),
+                iloc,
+                idat_offset: None,
+                idat_size: 0,
+                ipco_types: Vec::new(),
+                ipma_associations: HashMap::new(),
+                group_ids: Vec::new(),
+            };
+        let dimg = |to_ids: Vec<u32>| {
+            vec![isobmff::ItemReference {
+                ref_type: "dimg".into(),
+                from_id: 3,
+                to_ids,
+            }]
+        };
+        // 0 and 1 dimg inputs, plus missing item ID -> orphaned.
+        for bad_refs in [vec![], dimg(vec![1]), dimg(vec![1, 99]), dimg(vec![1, 1])] {
+            let mut f = Findings::new();
+            rule_iso_heif(&mut f, &base_meta(bad_refs, None), &[]);
+            let (state, gm, _) = f.resolve("ISOBMFF");
+            assert_eq!(state, ORPHANED);
+            assert!(gm.is_none());
+        }
+        // Zero-length iloc extent for gain map -> orphaned.
+        let empty_iloc = isobmff::IlocBox {
+            version: 1,
+            offset_size: 4,
+            length_size: 4,
+            base_offset_size: 0,
+            index_size: 0,
+            items: vec![isobmff::IlocItem {
+                item_id: 2,
+                construction_method: 0,
+                data_ref_index: 0,
+                base_offset: 0,
+                extents: vec![isobmff::IlocExtent {
+                    index: 0,
+                    offset: 100,
+                    length: 0,
+                }],
+            }],
+        };
+        let mut f_empty = Findings::new();
+        rule_iso_heif(
+            &mut f_empty,
+            &base_meta(dimg(vec![1, 2]), Some(empty_iloc)),
+            &[],
+        );
+        assert_eq!(f_empty.resolve("ISOBMFF").0, ORPHANED);
+
+        // Valid 2-input dimg linkage -> iso-heif pointing to gain map item 2.
+        let mut f_ok = Findings::new();
+        rule_iso_heif(&mut f_ok, &base_meta(dimg(vec![1, 2]), None), &[]);
+        let (state, gm, _) = f_ok.resolve("ISOBMFF");
+        assert_eq!(state, ISO_HEIF);
+        assert_eq!(gm.unwrap().item_id, Some(2));
     }
 
     #[test]
