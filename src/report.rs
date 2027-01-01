@@ -258,6 +258,8 @@ pub fn check_csv_rows(reports: &[FileReport]) -> Vec<Vec<String>> {
         "rules_fired".into(),
         "evidence".into(),
         "error".into(),
+        "orientation_mismatch".into(),
+        "ultrahdr".into(),
     ]];
     for r in reports {
         let ev: Vec<String> = r
@@ -273,6 +275,8 @@ pub fn check_csv_rows(reports: &[FileReport]) -> Vec<Vec<String>> {
             r.rules_fired.join(";"),
             ev.join(" | "),
             r.error.clone().unwrap_or_default(),
+            r.orientation_mismatch.clone().unwrap_or_default(),
+            r.ultrahdr.clone().unwrap_or_default(),
         ]);
     }
     rows
@@ -286,6 +290,8 @@ pub fn diff_csv_rows(diffs: &[Diff]) -> Vec<Vec<String>> {
         "source_state".into(),
         "export".into(),
         "export_state".into(),
+        "match_method".into(),
+        "dhash_distance".into(),
     ]];
     for d in diffs {
         rows.push(vec![
@@ -307,6 +313,8 @@ pub fn diff_csv_rows(diffs: &[Diff]) -> Vec<Vec<String>> {
                 .as_ref()
                 .map(|s| s.state.clone())
                 .unwrap_or_default(),
+            d.match_method.clone(),
+            d.dhash_distance.map(|n| n.to_string()).unwrap_or_default(),
         ]);
     }
     rows

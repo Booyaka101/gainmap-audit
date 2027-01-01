@@ -4,6 +4,49 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2027-01-01
+
+### Fixed
+- `detect::rule_iso_jpeg` now verifies a located secondary gain-map image
+  (non-thumbnail MPF entry with non-zero size, or appended JPEG secondary)
+  before firing `iso-jpeg`, classifying stripped ISO 21496-1 APP2 remnants
+  (both full `:-1` and pre-final prefix) as `orphaned`.
+- `detect::rule_iso_heif` now requires `iref dimg` to reference at least two
+  distinct item IDs present in `iinf` (with non-empty, non-zero-length `iloc`
+  extents when present, and an `idat` box for `construction_method = 1`),
+  classifying unlinked or payload-less `tmap` items as `orphaned`.
+- Tightened `isobmff::is_isobmff` and container dispatch in `detect.rs` to
+  require a still-image `ftyp` brand (`heic`, `heix`, `hevc`, `hevx`, `mif1`,
+  `msf1`, `avif`, `avis`, `heim`, `heis`, `tmap`) so MP4, MOV, M4A, and CR3
+  containers report unsupported instead of SDR HEIF.
+- Changed `isobmff::MetaBox::references_from` to collect all matching `iref`
+  sub-boxes with `.filter()` and `.flat_map()` instead of stopping at the first.
+- Changed `graft::slice_jpeg_images` to return `Result<Vec<&'a [u8]>, GraftError>`
+  and compute each slice end from the next smallest offset strictly greater
+  than `start` with explicit bounds checks, preventing panics on out-of-order
+  or duplicate MPF offsets.
+- Fixed `graft::append_ipma_entry` to upgrade `ipma` v0 boxes to v1 (rewriting
+  existing 2-byte item IDs as 4-byte `u32`s while preserving `flags`, including
+  `flags & 1 != 0` 2-byte property associations and essential bits) when
+  `item_id > 0xFFFF`.
+- Switched `tmap_id` and `grpl` `group_id` allocation to checked `u32`
+  arithmetic (`checked_add(1)`) while avoiding collisions with existing `grpl`
+  entity group IDs and returning `GraftError` on `u32::MAX` overflow.
+- Updated `graft::patch_xmp_gainmap_length` to resolve arbitrary namespace
+  prefixes bound to `http://ns.google.com/photos/1.0/container/item/` and
+  replace all matching gain-map length attributes.
+- Updated `cli::run_diff` to check `orientation_mismatch` across
+  `extra_sources` and `extra_exports` as well as `source` and `export` when
+  `--fail-on orientation-mismatch` is set.
+
+### Added
+- Optional `headroom_stops` and `gain_map_metadata` fields (source, base and
+  alternate headroom, and per-channel min/max/gamma/offsets) in `check --json`,
+  parsed from ISO 21496-1 APP2, ISO `tmap`, `hdrgm` XMP, Apple XMP, or Apple
+  MakerNote metadata when present.
+- `orientation_mismatch` and `ultrahdr` columns in `check`/`scan` CSV output,
+  and `match_method` and `dhash_distance` columns in `diff` CSV output.
+
 ## [1.0.2] - 2026-12-27
 
 ### Fixed

@@ -532,6 +532,8 @@ mod tests {
             rules_fired: Vec::new(),
             ultrahdr: None,
             orientation_mismatch: None,
+            headroom_stops: None,
+            gain_map_metadata: None,
         }
     }
 

@@ -12,10 +12,10 @@
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" />
     <img alt="Download binary" src=".github/assets/btn-1-dark.svg" height="34" />
   </picture></a>&nbsp;&nbsp;
-  <a href="https://github.com/Booyaka101/gainmap-audit/releases/tag/v1.0.2"><picture>
+  <a href="https://github.com/Booyaka101/gainmap-audit/releases/tag/v1.1.0"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
-    <img alt="Release v1.0.2" src=".github/assets/btn-2-dark.svg" height="34" />
+    <img alt="Release v1.1.0" src=".github/assets/btn-2-dark.svg" height="34" />
   </picture></a>&nbsp;&nbsp;
   <a href="https://github.com/Booyaka101/gainmap-audit/tree/main/src"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
@@ -124,9 +124,11 @@ Writes a new ISO/IEC 21496-1 compliant file without re-encoding the primary SDR 
 Four independent rules run against every file; each records its own evidence, and the highest-precedence rule that fired wins the reported state (`ultrahdr` > `iso-jpeg` > `iso-heif` > `apple-aux` > `orphaned`):
 
 1. **`ultrahdr`**: `hdrgm:Version` in the primary image's XMP (Adobe/Google Ultra HDR), cross-referenced against `Container:Directory` and any MPF secondary image.
-2. **`iso-jpeg`**: an APP2 segment identified by the literal `urn:iso:std:iso:ts:21496:-1` (ISO/IEC TS 21496-1).
-3. **`iso-heif`**: a `tmap` derived item in the HEIF/AVIF `meta` box, normally linked to its base image by an `iref` `dimg` reference.
+2. **`iso-jpeg`**: an APP2 segment identified by `urn:iso:std:iso:ts:21496:-1` (or the pre-final `urn:iso:std:iso:ts:21496` prefix) paired with a located secondary gain-map image (non-thumbnail MPF entry with non-zero size, or appended JPEG secondary). Without a secondary image, it reports `orphaned`.
+3. **`iso-heif`**: a `tmap` derived item in the HEIF/AVIF `meta` box linked via `iref` `dimg` to two distinct items present in `iinf` (with non-empty, non-zero-length `iloc` extents when present). Unlinked or payload-less `tmap` items report `orphaned`.
 4. **`apple-aux`**: an `auxC` box naming `urn:com:apple:photo:2020:aux:hdrgainmap` (HEIC), or an MPF secondary image whose own XMP carries `apdi:AuxiliaryImageType` or `HDRGainMap:HDRGainMapVersion` (JPEG). If the container can't be parsed at all, a byte-level scan for the same URN literal is used as a fallback (evidence rule `urn-scan`), so a file with an unusual box layout still gets flagged rather than silently reported clean.
+
+Non-image ISOBMFF containers (such as MP4, MOV, M4A, or CR3 files whose `ftyp` brands lack a still-image brand like `heic`, `mif1`, or `avif`) report `state: error` as unsupported rather than SDR HEIF.
 
 A fifth state, **`orphaned`**, is not a gain map flavour but a warning: the metadata and the payload no longer agree, so no viewer can render the file as HDR. It fires both ways round. The MPF index still lists a second image that looks like a gain map while nothing in the primary XMP points a viewer at it, or the primary XMP names a gain map that no image in the file actually holds.
 
@@ -212,7 +214,7 @@ Each pair gets one of:
 Global options:
 
 - `--json`: emit JSON instead of the table (`diff` emits `{"pairs": [...]}`).
-- `--csv PATH`: also write results as CSV to `PATH`.
+- `--csv PATH`: also write results as CSV to `PATH` (`check`/`scan` include `orientation_mismatch` and `ultrahdr`; `diff` includes `match_method` and `dhash_distance`).
 - `--fail-on LIST`: comma-separated states/verdicts that make the process exit 1. Default: `stripped,orphaned`. Also accepts `orientation-mismatch` to fail when a gain map's EXIF `Orientation`, ISOBMFF `irot`/`imir`, or coded aspect axis disagrees with the primary image.
 - `--verify-with-ultrahdr [PATH]`: ask libultrahdr's `ultrahdr_app` about every JPEG and record its answer alongside our own, with a warning on stderr wherever the two disagree. Looks up `ultrahdr_app` on `PATH` if no argument is given. Reported as `decoded`, `no-gainmap`, or `undecodable: <reason>` for a file it recognises but refuses to read, such as a gain map whose XMP is missing `hdrgm:GainMapMax`. Uses probe mode (`-m 1 -j FILE -P`), which reads the gain map metadata and writes nothing. libultrahdr before 1.5.0 has no `-P` and says so by name, so those builds get the full decode instead, in a scratch directory because that dumps a raw frame into its working directory.
 
@@ -242,7 +244,16 @@ Sample `gmaudit check --json` output:
         }
       ],
       "gain_map": {"source": "auxc-item", "offset": null, "length": null, "mime": "", "item_id": 10},
-      "error": null
+      "error": null,
+      "headroom_stops": 2.182001,
+      "gain_map_metadata": {
+        "source": "apple-makernote",
+        "base_hdr_headroom": 0.0,
+        "alternate_hdr_headroom": 2.182001,
+        "channels": [
+          {"gain_map_min": 0.0, "gain_map_max": 2.182001, "gamma": 1.0, "base_offset": 0.0, "alternate_offset": 0.0}
+        ]
+      }
     }
   ]
 }

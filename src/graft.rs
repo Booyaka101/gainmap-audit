@@ -19,12 +19,6 @@ use crate::{exif, isobmff, jpeg, xmp};
 const DEFAULT_APPLE_HEADROOM_STOPS: f64 = 2.0;
 const MAX_DENOMINATOR: i128 = 1_000_000;
 
-static GAINMAP_LENGTH_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?s)(Item:Semantic\s*=\s*["']GainMap["'][^>]*?Item:Length\s*=\s*["'])(\d+)(["'])|(Item:Length\s*=\s*["'])(\d+)(["'][^>]*?Item:Semantic\s*=\s*["']GainMap["'])"#,
-    )
-    .unwrap()
-});
 static RDF_LI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<rdf:li[^>]*>(.*?)</rdf:li>").unwrap());
 
@@ -39,7 +33,7 @@ impl fmt::Display for GraftError {
 
 impl std::error::Error for GraftError {}
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IsoGainMapChannel {
     pub gain_map_min: f64,
     pub gain_map_max: f64,
@@ -327,11 +321,13 @@ pub struct GraftResultJson<'a> {
     pub orientation_warning: Option<&'a str>,
 }
 
+pub(crate) fn round_stops(value: f64) -> f64 {
+    format!("{value:.6}").parse::<f64>().unwrap_or(value)
+}
+
 impl GraftResult {
     pub fn as_json(&self) -> GraftResultJson<'_> {
-        let rounded = format!("{:.6}", self.headroom_stops)
-            .parse::<f64>()
-            .unwrap_or(self.headroom_stops);
+        let rounded = round_stops(self.headroom_stops);
         GraftResultJson {
             input: path_posix(&self.input_path),
             output: path_posix(&self.output_path),
@@ -441,7 +437,7 @@ fn graft_jpeg(
     let gm_idx =
         detect::locate_jpeg_gain_map_index(&images, before.gain_map.as_ref(), mpf_index.as_ref())
             .unwrap_or(1);
-    let slices = slice_jpeg_images(&raw, &images);
+    let slices = slice_jpeg_images(&raw, &images)?;
     let before_pri_sha = sha256_jpeg_entropy(slices[0], &images[0])?;
     let before_gm_sha = sha256_jpeg_entropy(slices[gm_idx], &images[gm_idx])?;
 
@@ -493,7 +489,7 @@ fn graft_jpeg(
                 )));
             }
             let after_raw = fs::read(tmp_path).map_err(|e| GraftError(e.to_string()))?;
-            let after_slices = slice_jpeg_images(&after_raw, &after_images);
+            let after_slices = slice_jpeg_images(&after_raw, &after_images)?;
             if sha256_jpeg_entropy(after_slices[0], &after_images[0])? != before_pri_sha {
                 return Err(GraftError(
                     "primary JPEG bitstream SHA-256 invariance check failed".into(),
@@ -542,14 +538,43 @@ fn graft_jpeg(
     })
 }
 
-fn slice_jpeg_images<'a>(raw: &'a [u8], images: &[jpeg::JpegImage]) -> Vec<&'a [u8]> {
+fn slice_jpeg_images<'a>(
+    raw: &'a [u8],
+    images: &[jpeg::JpegImage],
+) -> Result<Vec<&'a [u8]>, GraftError> {
+    let mut offsets: Vec<usize> = Vec::with_capacity(images.len());
+    for img in images {
+        let start = usize::try_from(img.offset)
+            .map_err(|_| GraftError(format!("JPEG image {} offset overflows usize", img.index)))?;
+        if start > raw.len() {
+            return Err(GraftError(format!(
+                "JPEG image {} offset {start} exceeds file length {}",
+                img.index,
+                raw.len()
+            )));
+        }
+        offsets.push(start);
+    }
+    let mut sorted = offsets.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
     let mut out = Vec::with_capacity(images.len());
-    for i in 0..images.len() {
-        let start = images[i].offset as usize;
-        let end = images.get(i + 1).map_or(raw.len(), |n| n.offset as usize);
+    for (img, &start) in images.iter().zip(&offsets) {
+        let end = sorted
+            .iter()
+            .copied()
+            .find(|&o| o > start)
+            .unwrap_or(raw.len());
+        if start > end || end > raw.len() {
+            return Err(GraftError(format!(
+                "JPEG image {} slice [{start}..{end}] is out of bounds for length {}",
+                img.index,
+                raw.len()
+            )));
+        }
         out.push(&raw[start..end]);
     }
-    out
+    Ok(out)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -594,25 +619,25 @@ fn extract_jpeg_metadata(
     resolve_gain_map_metadata(&pri_xmp, &sec_xmp, jpeg::read_exif(primary).as_ref())
 }
 
-fn resolve_gain_map_metadata(
+pub(crate) fn parse_gain_map_metadata_opt(
     primary_xmp: &[xmp::Xmp],
     secondary_xmp: &[xmp::Xmp],
     primary_exif: Option<&exif::ExifInfo>,
-) -> (IsoGainMapMetadata, String) {
+) -> Option<(IsoGainMapMetadata, String)> {
     let mut combined = Vec::with_capacity(secondary_xmp.len() + primary_xmp.len());
     combined.extend(secondary_xmp.iter().cloned());
     combined.extend(primary_xmp.iter().cloned());
     if let Some(m) = IsoGainMapMetadata::from_hdrgm_xmp(&combined) {
-        return (m, "hdrgm-xmp".into());
+        return Some((m, "hdrgm-xmp".into()));
     }
     for pkt in &combined {
         if let Some(raw_hr) = pkt.get(xmp::HDRGAINMAP_NS, "HDRGainMapHeadroom") {
             if let Ok(linear) = raw_hr.trim().parse::<f64>() {
-                if linear > 0.0 {
-                    return (
+                if linear.is_finite() && linear > 0.0 {
+                    return Some((
                         IsoGainMapMetadata::from_apple_headroom(linear.log2()),
                         "apple-xmp".into(),
-                    );
+                    ));
                 }
             }
         }
@@ -620,16 +645,26 @@ fn resolve_gain_map_metadata(
     if let Some(info) = primary_exif {
         if let (Some(g), Some(h)) = (info.apple_hdr_gain, info.apple_hdr_headroom) {
             let stops = exif::apple_headroom_stops(g, h);
-            return (
+            return Some((
                 IsoGainMapMetadata::from_apple_headroom(stops),
                 "apple-makernote".into(),
-            );
+            ));
         }
     }
-    (
-        IsoGainMapMetadata::from_apple_headroom(DEFAULT_APPLE_HEADROOM_STOPS),
-        "apple-default".into(),
-    )
+    None
+}
+
+fn resolve_gain_map_metadata(
+    primary_xmp: &[xmp::Xmp],
+    secondary_xmp: &[xmp::Xmp],
+    primary_exif: Option<&exif::ExifInfo>,
+) -> (IsoGainMapMetadata, String) {
+    parse_gain_map_metadata_opt(primary_xmp, secondary_xmp, primary_exif).unwrap_or_else(|| {
+        (
+            IsoGainMapMetadata::from_apple_headroom(DEFAULT_APPLE_HEADROOM_STOPS),
+            "apple-default".into(),
+        )
+    })
 }
 
 fn insert_segment_after_leading_apps(
@@ -761,8 +796,21 @@ fn patch_xmp_gainmap_length(app1_payload: &[u8], new_length: usize) -> Result<Ve
         None => &[],
     };
     let text = String::from_utf8_lossy(trimmed);
+    let prefixes = xmp::Xmp::new(text.as_ref()).prefixes_for(xmp::ITEM_NS);
+    if prefixes.is_empty() {
+        return jpeg::build_app_segment(jpeg::APP1, app1_payload).map_err(GraftError);
+    }
+    let pfx = prefixes
+        .iter()
+        .map(|p| regex::escape(p))
+        .collect::<Vec<_>>()
+        .join("|");
+    let pattern = format!(
+        r#"(?s)((?:^|[\s<])(?:{pfx}):Semantic\s*=\s*(?:"GainMap"|'GainMap')[^>]*?\s(?:{pfx}):Length\s*=\s*["'])(\d+)(["'])|((?:^|[\s<])(?:{pfx}):Length\s*=\s*["'])(\d+)(["'][^>]*?\s(?:{pfx}):Semantic\s*=\s*(?:"GainMap"|'GainMap'))"#
+    );
+    let re = Regex::new(&pattern).map_err(|e| GraftError(e.to_string()))?;
     let mut matched = false;
-    let patched = GAINMAP_LENGTH_ATTR_RE.replace(&text, |caps: &Captures<'_>| {
+    let patched = re.replace_all(&text, |caps: &Captures<'_>| {
         matched = true;
         if let (Some(a), Some(b)) = (caps.get(1), caps.get(3)) {
             format!("{}{}{}", a.as_str(), new_length, b.as_str())
@@ -834,7 +882,13 @@ fn graft_isobmff(
     let (metadata, meta_source) =
         extract_isobmff_metadata(&mut win, &meta, primary_id, gain_map_id);
     let tmap_payload = metadata.encode_tmap_payload().map_err(GraftError)?;
-    let tmap_id = meta.items.iter().map(|i| i.item_id).max().unwrap_or(0) + 1;
+    let tmap_id = next_unique_id(
+        meta.items
+            .iter()
+            .map(|i| i.item_id)
+            .chain(meta.group_ids.iter().copied()),
+        "tmap item_id",
+    )?;
 
     let ftyp_box = top_boxes
         .iter()
@@ -1005,12 +1059,12 @@ fn hash_iloc_items(
     hashes
 }
 
-fn extract_isobmff_metadata(
+pub(crate) fn extract_isobmff_metadata_opt(
     win: &mut FileWindow,
     meta: &isobmff::MetaBox,
     primary_id: u32,
     gain_map_id: u32,
-) -> (IsoGainMapMetadata, String) {
+) -> Option<(IsoGainMapMetadata, String)> {
     let mime_ids: HashSet<u32> = meta
         .items
         .iter()
@@ -1032,7 +1086,21 @@ fn extract_isobmff_metadata(
     let pri_xmp = collect(win, primary_id);
     let sec_xmp = collect(win, gain_map_id);
     let pri_exif = isobmff::read_item_exif(win, meta, primary_id);
-    resolve_gain_map_metadata(&pri_xmp, &sec_xmp, pri_exif.as_ref())
+    parse_gain_map_metadata_opt(&pri_xmp, &sec_xmp, pri_exif.as_ref())
+}
+
+fn extract_isobmff_metadata(
+    win: &mut FileWindow,
+    meta: &isobmff::MetaBox,
+    primary_id: u32,
+    gain_map_id: u32,
+) -> (IsoGainMapMetadata, String) {
+    extract_isobmff_metadata_opt(win, meta, primary_id, gain_map_id).unwrap_or_else(|| {
+        (
+            IsoGainMapMetadata::from_apple_headroom(DEFAULT_APPLE_HEADROOM_STOPS),
+            "apple-default".into(),
+        )
+    })
 }
 
 fn rebuild_ftyp_with_tmap(ftyp_box: &isobmff::IsoBox) -> Result<Vec<u8>, GraftError> {
@@ -1115,7 +1183,7 @@ fn rebuild_isobmff_meta(
             "iprp" => new_children.push(patch_iprp(win, child, meta, primary_id, tmap_id)?),
             "grpl" => {
                 saw_grpl = true;
-                new_children.push(patch_grpl(&child.payload, tmap_id, primary_id, meta));
+                new_children.push(patch_grpl(&child.payload, tmap_id, primary_id, meta)?);
             }
             "idat" => {
                 saw_idat = true;
@@ -1132,7 +1200,7 @@ fn rebuild_isobmff_meta(
         new_children.push(build_iref(tmap_id, primary_id, gain_map_id));
     }
     if !saw_grpl {
-        new_children.push(build_grpl(tmap_id, primary_id, meta));
+        new_children.push(build_grpl(tmap_id, primary_id, meta)?);
     }
     if !saw_idat {
         new_children.push(new_idat);
@@ -1374,10 +1442,9 @@ fn append_ipma_entry(
     let version = payload[0];
     let flags = ((payload[1] as u32) << 16) | ((payload[2] as u32) << 8) | payload[3] as u32;
     let entry_count = exif::read_u32(payload, 4, true).unwrap_or(0);
-    if version < 1 && item_id > 0xFFFF {
-        return Ok(isobmff::pack_box("ipma", payload));
-    }
-    let id_width = if version < 1 { 2 } else { 4 };
+    let upgrade = version < 1 && item_id > 0xFFFF;
+    let out_version = if upgrade { 1 } else { version };
+    let id_width = if out_version < 1 { 2 } else { 4 };
     let idx_width = if flags & 1 != 0 { 2 } else { 1 };
     let new_count = entry_count
         .checked_add(1)
@@ -1386,7 +1453,34 @@ fn append_ipma_entry(
         .map_err(|_| GraftError("ipma property association count overflows u8".into()))?;
     let mut body = Vec::new();
     body.extend_from_slice(&new_count.to_be_bytes());
-    body.extend_from_slice(&payload[8..]);
+    if upgrade {
+        let mut pos = 8usize;
+        for _ in 0..entry_count {
+            let header_end = pos
+                .checked_add(3)
+                .ok_or_else(|| GraftError("ipma entry offset overflow".into()))?;
+            if header_end > payload.len() {
+                return Err(GraftError("truncated ipma entry".into()));
+            }
+            let old_id = exif::read_u16(payload, pos, true).unwrap() as u32;
+            let assoc_count = payload[pos + 2] as usize;
+            let assocs_len = assoc_count
+                .checked_mul(idx_width)
+                .ok_or_else(|| GraftError("ipma association length overflow".into()))?;
+            let assocs_end = header_end
+                .checked_add(assocs_len)
+                .ok_or_else(|| GraftError("ipma association offset overflow".into()))?;
+            let assocs = payload
+                .get(header_end..assocs_end)
+                .ok_or_else(|| GraftError("truncated ipma association list".into()))?;
+            push_id(&mut body, old_id, 4);
+            body.push(assoc_count as u8);
+            body.extend_from_slice(assocs);
+            pos = assocs_end;
+        }
+    } else {
+        body.extend_from_slice(&payload[8..]);
+    }
     push_id(&mut body, item_id, id_width);
     body.push(prop_count);
     for &idx in prop_indices {
@@ -1396,34 +1490,61 @@ fn append_ipma_entry(
             body.push(idx as u8);
         }
     }
-    Ok(isobmff::pack_full_box("ipma", version, flags, &body))
+    Ok(isobmff::pack_full_box("ipma", out_version, flags, &body))
 }
 
-fn build_altr_box(tmap_id: u32, primary_id: u32, meta: &isobmff::MetaBox) -> Vec<u8> {
-    let group_id = meta
-        .items
-        .iter()
-        .map(|i| i.item_id)
-        .chain(std::iter::once(tmap_id))
+fn next_unique_id(ids: impl IntoIterator<Item = u32>, label: &str) -> Result<u32, GraftError> {
+    ids.into_iter()
         .max()
         .unwrap_or(0)
-        + 1;
+        .checked_add(1)
+        .ok_or_else(|| GraftError(format!("cannot allocate {label}: u32 overflow")))
+}
+
+fn build_altr_box(
+    tmap_id: u32,
+    primary_id: u32,
+    meta: &isobmff::MetaBox,
+    extra_group_ids: &[u32],
+) -> Result<Vec<u8>, GraftError> {
+    let group_id = next_unique_id(
+        meta.items
+            .iter()
+            .map(|i| i.item_id)
+            .chain(std::iter::once(tmap_id))
+            .chain(meta.group_ids.iter().copied())
+            .chain(extra_group_ids.iter().copied()),
+        "grpl group_id",
+    )?;
     let mut payload = Vec::with_capacity(16);
     payload.extend_from_slice(&group_id.to_be_bytes());
     payload.extend_from_slice(&2u32.to_be_bytes());
     payload.extend_from_slice(&tmap_id.to_be_bytes());
     payload.extend_from_slice(&primary_id.to_be_bytes());
-    isobmff::pack_full_box("altr", 0, 0, &payload)
+    Ok(isobmff::pack_full_box("altr", 0, 0, &payload))
 }
 
-fn patch_grpl(payload: &[u8], tmap_id: u32, primary_id: u32, meta: &isobmff::MetaBox) -> Vec<u8> {
+fn patch_grpl(
+    payload: &[u8],
+    tmap_id: u32,
+    primary_id: u32,
+    meta: &isobmff::MetaBox,
+) -> Result<Vec<u8>, GraftError> {
+    let existing = isobmff::parse_grpl_group_ids(payload);
     let mut body = payload.to_vec();
-    body.extend_from_slice(&build_altr_box(tmap_id, primary_id, meta));
-    isobmff::pack_box("grpl", &body)
+    body.extend_from_slice(&build_altr_box(tmap_id, primary_id, meta, &existing)?);
+    Ok(isobmff::pack_box("grpl", &body))
 }
 
-fn build_grpl(tmap_id: u32, primary_id: u32, meta: &isobmff::MetaBox) -> Vec<u8> {
-    isobmff::pack_box("grpl", &build_altr_box(tmap_id, primary_id, meta))
+fn build_grpl(
+    tmap_id: u32,
+    primary_id: u32,
+    meta: &isobmff::MetaBox,
+) -> Result<Vec<u8>, GraftError> {
+    Ok(isobmff::pack_box(
+        "grpl",
+        &build_altr_box(tmap_id, primary_id, meta, &[])?,
+    ))
 }
 
 fn append_tmap_to_iloc(
@@ -1908,5 +2029,129 @@ mod tests {
             ..ftyp
         };
         assert!(rebuild_ftyp_with_tmap(&short).is_err());
+    }
+
+    #[test]
+    fn slice_jpeg_images_handles_out_of_order_duplicate_and_oob_offsets() {
+        let raw = b"0123456789abcdefghij";
+        let mk = |index, offset| jpeg::JpegImage {
+            index,
+            offset,
+            segments: Vec::new(),
+        };
+        let images = vec![mk(0, 0), mk(1, 12), mk(2, 5)];
+        let slices = slice_jpeg_images(raw, &images).unwrap();
+        assert_eq!(slices[0], b"01234");
+        assert_eq!(slices[1], b"cdefghij");
+        assert_eq!(slices[2], b"56789ab");
+
+        let dup = vec![mk(0, 0), mk(1, 5), mk(2, 5)];
+        let dup_slices = slice_jpeg_images(raw, &dup).unwrap();
+        assert_eq!(dup_slices[0], b"01234");
+        assert_eq!(dup_slices[1], b"56789abcdefghij");
+        assert_eq!(dup_slices[2], b"56789abcdefghij");
+
+        let oob = vec![mk(0, 0), mk(1, 99)];
+        assert!(slice_jpeg_images(raw, &oob).is_err());
+    }
+
+    #[test]
+    fn append_ipma_entry_upgrades_v0_to_v1_for_large_item_ids() {
+        // flags = 0 (1-byte assoc index) and flags = 1 (2-byte assoc index, preserving essential bit).
+        for flags in [0u32, 1u32] {
+            let mut payload = vec![0u8, 0, 0, flags as u8];
+            payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+            payload.extend_from_slice(&7u16.to_be_bytes()); // old item_id = 7
+            payload.push(1); // assoc_count = 1
+            if flags & 1 != 0 {
+                payload.extend_from_slice(&0x8003u16.to_be_bytes());
+            } else {
+                payload.push(0x83);
+            }
+            let box_bytes = append_ipma_entry(&payload, 70_000, &[2, 5]).unwrap();
+            assert_eq!(box_bytes[8], 1); // upgraded to version 1
+            assert_eq!(box_bytes[11], flags as u8);
+            let parsed_count = exif::read_u32(&box_bytes, 12, true).unwrap();
+            assert_eq!(parsed_count, 2);
+            let entry0_id = exif::read_u32(&box_bytes, 16, true).unwrap();
+            assert_eq!(entry0_id, 7);
+            assert_eq!(box_bytes[20], 1);
+            let after_entry0 = if flags & 1 != 0 {
+                assert_eq!(exif::read_u16(&box_bytes, 21, true), Some(0x8003));
+                23
+            } else {
+                assert_eq!(box_bytes[21], 0x83);
+                22
+            };
+            assert_eq!(exif::read_u32(&box_bytes, after_entry0, true), Some(70_000));
+            assert_eq!(box_bytes[after_entry0 + 4], 2);
+        }
+
+        // Truncated existing entry fails cleanly instead of producing corrupt output.
+        let trunc = [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 7];
+        assert!(append_ipma_entry(&trunc, 70_000, &[1]).is_err());
+    }
+
+    #[test]
+    fn grpl_allocation_avoids_existing_ids_and_guards_u32_max() {
+        let mut meta = isobmff::MetaBox {
+            offset: 0,
+            primary_item: Some(1),
+            items: vec![isobmff::ItemInfo {
+                item_id: 2,
+                item_type: "hvc1".into(),
+                name: String::new(),
+            }],
+            references: Vec::new(),
+            aux_types: Vec::new(),
+            aux_type_items: HashMap::new(),
+            item_dimensions: HashMap::new(),
+            item_rotations: HashMap::new(),
+            item_mirrors: HashMap::new(),
+            iloc: None,
+            idat_offset: None,
+            idat_size: 0,
+            ipco_types: Vec::new(),
+            ipma_associations: HashMap::new(),
+            group_ids: Vec::new(),
+        };
+        let existing_grpl = isobmff::pack_full_box("altr", 0, 0, &[0, 0, 0, 10, 0, 0, 0, 0]);
+        let patched = patch_grpl(&existing_grpl, 3, 1, &meta).unwrap();
+        assert_eq!(isobmff::parse_grpl_group_ids(&patched[8..]), vec![10, 11]);
+
+        let overflow_grpl = isobmff::pack_full_box(
+            "altr",
+            0,
+            0,
+            &u32::MAX
+                .to_be_bytes()
+                .into_iter()
+                .chain([0, 0, 0, 0])
+                .collect::<Vec<_>>(),
+        );
+        assert!(patch_grpl(&overflow_grpl, 3, 1, &meta).is_err());
+
+        meta.group_ids = vec![u32::MAX];
+        assert!(build_altr_box(3, 1, &meta, &[]).is_err());
+        assert!(next_unique_id([1, u32::MAX], "test_id").is_err());
+    }
+
+    #[test]
+    fn patch_xmp_length_handles_custom_prefixes_collisions_and_multiple_items() {
+        let mut payload = jpeg::XMP_ID.to_vec();
+        payload.extend_from_slice(
+            br#"<rdf:Description xmlns:Item="http://example.com/other/" xmlns:it="http://ns.google.com/photos/1.0/container/item/">
+                <rdf:li Item:Semantic="GainMap" Item:Length="77"/>
+                <rdf:li it:Semantic="GainMap" it:Length="100"/>
+                <rdf:li it:Length='200' it:Semantic='GainMap'/>
+            </rdf:Description>"#,
+        );
+        let seg = patch_xmp_gainmap_length(&payload, 4096).unwrap();
+        let text = String::from_utf8_lossy(&seg);
+        assert!(text.contains(r#"Item:Length="77""#));
+        assert!(text.contains(r#"it:Length="4096""#));
+        assert!(text.contains("it:Length='4096'"));
+        assert!(!text.contains(r#"it:Length="100""#));
+        assert!(!text.contains("it:Length='200'"));
     }
 }

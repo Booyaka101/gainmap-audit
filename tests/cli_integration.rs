@@ -282,7 +282,26 @@ fn diff_modes_error_exit_and_csv_work() {
     assert_eq!(verdicts["broken"], "error");
     assert_eq!(verdicts["only-src"], "unpaired-source");
     let csv_text = fs::read_to_string(csv_path).unwrap();
-    assert!(csv_text.starts_with("stem,verdict,source,source_state,export,export_state\r\n"));
+    assert!(csv_text.starts_with(
+        "stem,verdict,source,source_state,export,export_state,match_method,dhash_distance\r\n"
+    ));
+
+    let check_csv = tmp.path().join("check.csv");
+    let (code, stdout, _) = run_cli(&[
+        "check",
+        corpus_dir().join("small_uhdr.jpg").to_str().unwrap(),
+        "--json",
+        "--csv",
+        check_csv.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK);
+    let check_csv_text = fs::read_to_string(check_csv).unwrap();
+    assert!(check_csv_text.starts_with(
+        "path,state,container,size,rules_fired,evidence,error,orientation_mismatch,ultrahdr\r\n"
+    ));
+    let check_json: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(check_json["files"][0]["headroom_stops"].is_number());
+    assert!(check_json["files"][0]["gain_map_metadata"]["channels"].is_array());
 
     // Empty scan prints clean "0 files" and exits 0.
     let empty = tmp.path().join("empty");
@@ -463,4 +482,210 @@ fn verify_with_ultrahdr_stub_contract_and_isolation() {
     assert!(stderr.contains("not found, skipping verification"));
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert!(v["files"][0].get("ultrahdr").is_none());
+}
+
+fn minimal_jpeg_with_segments(segments: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0xFF, 0xD8];
+    for seg in segments {
+        out.extend_from_slice(seg);
+    }
+    // Minimal 2-byte SOS header + dummy entropy + EOI.
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x01, 0x02, 0x03, 0xFF, 0xD9]);
+    out
+}
+
+fn build_isobmff_with_tmap(dimg_entries: &[Vec<u32>]) -> Vec<u8> {
+    let ftyp = isobmff::pack_box("ftyp", b"heic\x00\x00\x00\x00heicmif1tmap");
+    let pitm = isobmff::pack_full_box("pitm", 0, 0, &1u16.to_be_bytes());
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&3u16.to_be_bytes());
+    for (id, typ) in [(1u16, b"hvc1"), (2u16, b"hvc1"), (3u16, b"tmap")] {
+        let mut infe = Vec::new();
+        infe.extend_from_slice(&id.to_be_bytes());
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(typ);
+        infe.push(0);
+        iinf_body.extend_from_slice(&isobmff::pack_full_box("infe", 2, 0, &infe));
+    }
+    let iinf = isobmff::pack_full_box("iinf", 0, 0, &iinf_body);
+    let mut iref_body = Vec::new();
+    for targets in dimg_entries {
+        let mut dimg = Vec::new();
+        dimg.extend_from_slice(&3u16.to_be_bytes());
+        dimg.extend_from_slice(&(targets.len() as u16).to_be_bytes());
+        for &t in targets {
+            dimg.extend_from_slice(&(t as u16).to_be_bytes());
+        }
+        iref_body.extend_from_slice(&isobmff::pack_box("dimg", &dimg));
+    }
+    let iref = isobmff::pack_full_box("iref", 0, 0, &iref_body);
+    let mut meta_body = pitm;
+    meta_body.extend_from_slice(&iinf);
+    meta_body.extend_from_slice(&iref);
+    let meta = isobmff::pack_full_box("meta", 0, 0, &meta_body);
+    let mut out = ftyp;
+    out.extend_from_slice(&meta);
+    out
+}
+
+#[test]
+fn stripped_iso_jpeg_and_broken_tmap_heif_are_orphaned() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Graft apple_gainmap_new.jpg to ISO-JPEG, then strip secondary image bytes.
+    let grafted = tmp.path().join("apple_iso.jpg");
+    let (code, _, stderr) = run_cli(&[
+        "graft",
+        corpus_dir().join("apple_gainmap_new.jpg").to_str().unwrap(),
+        "-o",
+        grafted.to_str().unwrap(),
+    ]);
+    assert_eq!(code, EXIT_OK, "{stderr}");
+    let mut win = FileWindow::open(&grafted).unwrap();
+    let images = jpeg::walk(&mut win).unwrap();
+    let stripped_bytes = win.read_at(0, images[1].offset as usize).unwrap();
+    let stripped = tmp.path().join("stripped_iso.jpg");
+    fs::write(&stripped, stripped_bytes).unwrap();
+
+    let (code, stdout, _) = run_cli(&["check", stripped.to_str().unwrap(), "--json"]);
+    assert_eq!(code, EXIT_FINDINGS);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["files"][0]["state"].as_str(), Some(ORPHANED));
+
+    // Pre-final urn:iso:std:iso:ts:21496 without secondary image -> orphaned.
+    let app2_prefix = jpeg::build_app_segment(jpeg::APP2, b"urn:iso:std:iso:ts:21496\x00").unwrap();
+    let prefix_only = tmp.path().join("prefix_only.jpg");
+    fs::write(&prefix_only, minimal_jpeg_with_segments(&[app2_prefix])).unwrap();
+    let (code, stdout, _) = run_cli(&["check", prefix_only.to_str().unwrap(), "--json"]);
+    assert_eq!(code, EXIT_FINDINGS);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["files"][0]["state"].as_str(), Some(ORPHANED));
+
+    // HEIF with tmap referencing only 1 dimg input -> orphaned.
+    let one_dimg = tmp.path().join("one_dimg.heic");
+    fs::write(&one_dimg, build_isobmff_with_tmap(&[vec![1]])).unwrap();
+    let (code, stdout, _) = run_cli(&["check", one_dimg.to_str().unwrap(), "--json"]);
+    assert_eq!(code, EXIT_FINDINGS);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["files"][0]["state"].as_str(), Some(ORPHANED));
+
+    // HEIF with tmap linked via two separate iref dimg sub-boxes -> valid iso-heif.
+    let multi_dimg = tmp.path().join("multi_dimg.heic");
+    fs::write(&multi_dimg, build_isobmff_with_tmap(&[vec![1], vec![2]])).unwrap();
+    let (code, stdout, _) = run_cli(&["check", multi_dimg.to_str().unwrap(), "--json"]);
+    assert_eq!(code, EXIT_OK);
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["files"][0]["state"].as_str(), Some(ISO_HEIF));
+    assert_eq!(v["files"][0]["gain_map"]["item_id"].as_u64(), Some(2));
+}
+
+#[test]
+fn non_image_ftyp_containers_are_rejected_as_unsupported() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (filename, brand_payload) in [
+        ("video.heic", b"isom\x00\x00\x02\x00isommp41".as_slice()),
+        ("clip.mov", b"qt  \x00\x00\x02\x00qt  ".as_slice()),
+        ("raw.cr3", b"crx \x00\x00\x00\x01crx isom".as_slice()),
+    ] {
+        let p = tmp.path().join(filename);
+        let mut raw = isobmff::pack_box("ftyp", brand_payload);
+        raw.extend_from_slice(&isobmff::pack_box("mdat", b"payload"));
+        fs::write(&p, raw).unwrap();
+        let (code, stdout, _) = run_cli(&["check", p.to_str().unwrap(), "--json"]);
+        assert_eq!(code, EXIT_FINDINGS, "{filename}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["files"][0]["state"].as_str(), Some("error"), "{filename}");
+        assert!(v["files"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported ISOBMFF"));
+    }
+}
+
+#[test]
+fn graft_handles_out_of_order_mpf_offsets_without_panicking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut apple_xmp = jpeg::XMP_ID.to_vec();
+    apple_xmp.extend_from_slice(
+        br#"<rdf:Description xmlns:apdi="http://ns.apple.com/pixeldatainfo/1.0/" apdi:AuxiliaryImageType="urn:com:apple:photo:2020:aux:hdrgainmap"/>"#,
+    );
+    let gm_bytes =
+        minimal_jpeg_with_segments(&[jpeg::build_app_segment(jpeg::APP1, &apple_xmp).unwrap()]);
+    let thumb_bytes = minimal_jpeg_with_segments(&[]);
+
+    // Build primary with placeholder MPF pointing at [0, thumb @ end, gain_map @ mid].
+    let probe_mpf = jpeg::build_mpf_app2(
+        &[
+            (0x0003_0000, 0, 0),
+            (0x0001_0001, thumb_bytes.len() as u32, 0),
+            (0, gm_bytes.len() as u32, 0),
+        ],
+        true,
+    )
+    .unwrap();
+    let primary_probe = minimal_jpeg_with_segments(std::slice::from_ref(&probe_mpf));
+    let pri_size = primary_probe.len();
+    let mpf_tiff_base = 2 + 4 + jpeg::MPF_ID.len();
+    let gm_off = pri_size;
+    let thumb_off = pri_size + gm_bytes.len();
+    let real_mpf = jpeg::build_mpf_app2(
+        &[
+            (0x0003_0000, pri_size as u32, 0),
+            (
+                0x0001_0001,
+                thumb_bytes.len() as u32,
+                (thumb_off - mpf_tiff_base) as u32,
+            ),
+            (0, gm_bytes.len() as u32, (gm_off - mpf_tiff_base) as u32),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(real_mpf.len(), probe_mpf.len());
+    let mut raw = minimal_jpeg_with_segments(&[real_mpf]);
+    raw.extend_from_slice(&gm_bytes);
+    raw.extend_from_slice(&thumb_bytes);
+
+    let src = tmp.path().join("out_of_order.jpg");
+    let dst = tmp.path().join("out_of_order_iso.jpg");
+    fs::write(&src, raw).unwrap();
+
+    let (code, stdout, stderr) = run_cli(&[
+        "graft",
+        src.to_str().unwrap(),
+        "-o",
+        dst.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code, EXIT_OK, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["graft"]["after_state"].as_str(), Some(ISO_JPEG));
+    assert_eq!(v["graft"]["invariance_verified"].as_bool(), Some(true));
+}
+
+#[test]
+fn check_json_surfaces_headroom_stops_for_iso_ultrahdr_and_apple_corpus() {
+    let dir = corpus_dir();
+    for (name, expected_src) in [
+        ("small_uhdr.jpg", "iso-app2"),
+        ("seine_sdr_gainmap_notmapbrand.avif", "iso-tmap"),
+        ("color_grid_gainmap_different_grid.avif", "iso-tmap"),
+        ("paris_exif_xmp_gainmap_bigendian.jpg", "hdrgm-xmp"),
+        ("apple_gainmap_new.jpg", "apple-xmp"),
+        ("apple_hdr_sample.heic", "apple-makernote"),
+    ] {
+        let p = dir.join(name);
+        let (code, stdout, _) = run_cli(&["check", p.to_str().unwrap(), "--json"]);
+        assert_eq!(code, EXIT_OK, "{name}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        let entry = &v["files"][0];
+        let stops = entry["headroom_stops"].as_f64().unwrap_or_else(|| {
+            panic!("missing headroom_stops on {name}: {entry}");
+        });
+        assert!(stops >= 0.0, "{name}: {stops}");
+        assert_eq!(
+            entry["gain_map_metadata"]["source"].as_str(),
+            Some(expected_src),
+            "{name}: {entry}"
+        );
+    }
 }
